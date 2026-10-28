@@ -814,8 +814,9 @@ function ScheduledTaskDialogContent({
         setBaseBranch(null);
         setNotifications(true);
         setSandboxMode(false);
-        setProjectChoice(initialProject?.name ?? null);
-        setPickedProjectId(initialProject?.id ?? null);
+        const seededProject = projectsSupported ? initialProject : undefined;
+        setProjectChoice(seededProject?.name ?? null);
+        setPickedProjectId(seededProject?.id ?? null);
         setMcpServices([]);
       }
       setError(null);
@@ -830,6 +831,7 @@ function ScheduledTaskDialogContent({
     factoryIntakePreset,
     initialSchedule,
     defaultTriggerSchedule,
+    projectsSupported,
     editingTask,
     editingTriggerConfig,
     savedSchedule,
