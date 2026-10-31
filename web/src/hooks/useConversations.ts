@@ -2761,6 +2761,9 @@ export interface ProjectSummary {
   icon?: string | null;
   /** Whether the viewer muted every session in the project (`config.muted`). */
   muted?: boolean;
+  /** Chosen color (a theme palette id), or null/absent for the muted folder.
+      Sourced from the project's `config.color`. */
+  color?: string | null;
 }
 
 async function fetchProjects(signal?: AbortSignal): Promise<ProjectSummary[]> {
@@ -3578,6 +3581,8 @@ interface ProjectRenameVariables {
   id: string | null;
   oldName: string;
   newName: string;
+  /** Initial config for a promoted label-only folder; ignored when `id` is set. */
+  config?: ProjectConfig;
 }
 
 /** Header rename outcomes stay with the query client when its title unmounts. */
@@ -3642,7 +3647,7 @@ export function useRenameProject({ mutationKey }: { mutationKey?: MutationKey } 
   const queryClient = useQueryClient();
   return useMutation({
     mutationKey,
-    mutationFn: async ({ id, oldName, newName }: ProjectRenameVariables) => {
+    mutationFn: async ({ id, oldName, newName, config }: ProjectRenameVariables) => {
       projectRenameAttempt += 1;
       const version = projectRenameAttempt;
       // The target project id: rename the existing row (first-class), or
@@ -3651,7 +3656,7 @@ export function useRenameProject({ mutationKey }: { mutationKey?: MutationKey } 
       if (projectId !== null) {
         await apiRenameProject(projectId, newName);
       } else {
-        projectId = (await apiCreateProject(newName)).id;
+        projectId = (await apiCreateProject(newName, config)).id;
       }
       const savedProjectId = projectId;
       successfulProjectRenameVersions.set(
@@ -3750,8 +3755,10 @@ export function useUpdateProjectConfig() {
       name: string;
       config: ProjectConfig;
     }) => {
-      const projectId = id ?? (await apiCreateProject(name)).id;
-      return apiUpdateProjectConfig(projectId, config);
+      // Promote with the config in the create itself: a follow-up PATCH would
+      // replace the config the create stored (including its auto-assigned color).
+      if (id === null) return apiCreateProject(name, config);
+      return apiUpdateProjectConfig(id, config);
     },
     onSuccess: (project) => {
       // Seed the fresh config into the cache (not just invalidate) so the
@@ -3770,6 +3777,7 @@ export function useUpdateProjectConfig() {
           id: project.id,
           name: project.name,
           icon: project.config?.icon,
+          color: project.config?.color,
           muted: project.config?.muted === true,
         };
         return prev.some((p) => p.name === project.name)
