@@ -451,6 +451,7 @@ function useHeaderConversation(conversationId: string | undefined, conversations
   const headerProjectName =
     headerProjectSummary?.name ?? breadcrumbConv?.labels?.[PROJECT_LABEL_KEY] ?? null;
   const headerProjectIcon = headerProjectSummary?.icon ?? null;
+  const headerProjectColor = headerProjectSummary?.color ?? null;
   const headerTitleLinkTo =
     isChildSession && activeSession?.parentSessionId
       ? `/c/${activeSession.parentSessionId}`
@@ -528,6 +529,7 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     conversationTitle: headerConversationTitle,
     projectName: headerProjectName,
     projectIcon: headerProjectIcon,
+    projectColor: headerProjectColor,
     titleLinkTo: headerTitleLinkTo,
     actionConversation,
     canShare,
@@ -3802,6 +3804,7 @@ function AppShellImpl() {
                     conversationTitle={header.conversationTitle}
                     projectName={header.projectName}
                     projectIcon={header.projectIcon}
+                    projectColor={header.projectColor}
                     titleLinkTo={header.titleLinkTo}
                     pageTitle={
                       projectHomeName !== null ? (
