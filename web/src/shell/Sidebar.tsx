@@ -437,8 +437,8 @@ import {
   type PullRequestStatusSummary,
 } from "@/lib/pullRequestStatus";
 import {
-  SessionEnvironmentLabel,
   SessionHarnessIcon,
+  sessionLocationIcon,
   sessionLocationLabel,
   sessionRepoName,
   SessionMetaLine,
@@ -6976,6 +6976,7 @@ function SessionTooltipContent({
       />
     );
   }
+  const LocationIcon = sessionLocationIcon(conversation, hostsById);
   return (
     <HoverCardContent
       // Not an ARIA tooltip: its details hold links. The row still names it as its description.
@@ -6996,7 +6997,7 @@ function SessionTooltipContent({
         <span aria-hidden>·</span>
         <SessionHarnessIcon conversation={conversation} testId="session-tooltip-harness" />
         <span data-testid="session-tooltip-location" className="flex min-w-0 items-center gap-1.5">
-          <LaptopIcon aria-hidden className="size-3.5 shrink-0" />
+          <LocationIcon aria-hidden className="size-3.5 shrink-0" />
           <span className="truncate">{sessionLocationLabel(conversation, hostsById)}</span>
         </span>
       </p>
@@ -7335,9 +7336,12 @@ function ConversationRowImpl({
     show.includes("project") && !inOwnProjectFolder && currentProject !== null
       ? { name: currentProject, icon: projectFlyoutIcon }
       : null;
-  const metaEnvironment = show.includes("environment") ? (
-    <SessionEnvironmentLabel conversation={conversation} hostsById={hostsById} />
-  ) : null;
+  const metaEnvironment = show.includes("environment")
+    ? {
+        icon: sessionLocationIcon(conversation, hostsById),
+        label: sessionLocationLabel(conversation, hostsById),
+      }
+    : null;
   const metaRepo = show.includes("repo") ? sessionRepoName(conversation) : null;
   const metaBranch = useSessionBranch(conversation, show.includes("branch"));
   // Overlays (checkbox, badges, controls; each also `-translate-y-1/2`) center on
