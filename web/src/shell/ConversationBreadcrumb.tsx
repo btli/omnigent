@@ -30,6 +30,7 @@ export function ConversationBreadcrumb({
   projectName,
   projectIcon,
   showProjectName = false,
+  projectLucideIcon,
   projectColor,
   projectTag,
   titleSlot,
@@ -54,6 +55,8 @@ export function ConversationBreadcrumb({
   projectIcon?: string | null;
   /** Include the current Factory name for its Lead, including read-only headers. */
   showProjectName?: boolean;
+  /** The filed project's lucide icon name, or `null`/absent for the folder glyph. */
+  projectLucideIcon?: string | null;
   /** The filed project's palette color, or `null`/absent for a muted folder. */
   projectColor?: string | null;
   /**
@@ -136,6 +139,7 @@ export function ConversationBreadcrumb({
                     {showProjectName ? (
                       <ProjectRowIcon
                         icon={projectIcon}
+                        lucideIcon={projectLucideIcon}
                         color={projectColor}
                         className="size-4 text-[16px]"
                       />
@@ -144,6 +148,7 @@ export function ConversationBreadcrumb({
                       <span className="flex size-6 shrink-0 items-center justify-center">
                         <ProjectRowIcon
                           icon={projectIcon}
+                          lucideIcon={projectLucideIcon}
                           color={projectColor}
                           className="size-4 text-[16px]"
                         />
@@ -158,6 +163,7 @@ export function ConversationBreadcrumb({
                     <div className="flex gap-1 text-muted-foreground">
                       <ProjectRowIcon
                         icon={projectIcon}
+                        lucideIcon={projectLucideIcon}
                         color={projectColor}
                         className="size-4 text-[16px]"
                       />
