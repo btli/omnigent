@@ -3515,6 +3515,7 @@ def register_core_routes(
                     )
                 for proj in projects:
                     icon = proj.config.get("icon")
+                    lucide_icon = proj.config.get("lucide_icon")
                     color = proj.config.get("color")
                     summaries.append(
                         SessionProjectSummary(
@@ -3523,6 +3524,7 @@ def register_core_routes(
                             icon=icon if isinstance(icon, str) else None,
                             muted=proj.config.get("muted") is True,
                             factory_enabled=factory_config_enabled(proj.config),
+                            lucide_icon=lucide_icon if isinstance(lucide_icon, str) else None,
                             color=color if isinstance(color, str) else None,
                         )
                     )
