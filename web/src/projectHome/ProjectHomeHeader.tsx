@@ -33,7 +33,6 @@ import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/rout
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { cn } from "@/lib/utils";
 import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
-import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
 import { SessionMenuHeader } from "@/shell/SessionMenuHeader";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
 import { projectHomePath } from "./projectHomeNavigation";
@@ -301,12 +300,9 @@ function ProjectHomeActionsMenu({
         </DropdownMenuTrigger>
         <DropdownMenuContent
           align={isMobile ? "end" : "start"}
+          mobileSurface="solid"
           collisionPadding={isMobile ? 16 : undefined}
-          className={cn(
-            "min-w-40",
-            MOBILE_GLASS_SURFACE,
-            isMobile && "w-[calc(100vw-2rem)] max-w-[calc(100vw-2rem)]",
-          )}
+          className={cn("min-w-40", isMobile && "w-[calc(100vw-2rem)] max-w-[calc(100vw-2rem)]")}
           onCloseAutoFocus={(event) => {
             const dialog = opening.current;
             if (dialog === null) {
