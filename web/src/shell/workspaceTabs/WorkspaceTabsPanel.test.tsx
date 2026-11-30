@@ -23,6 +23,7 @@ import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type { PullRequest, PullRequestAssociation } from "@/hooks/usePullRequests";
 import type * as PanesViewGateModule from "../panesViewGate";
 import { resetPaneSplitsCache, updatePaneSplit } from "../paneSplitStore";
+import { useFileFinderStore } from "@/store/fileFinder";
 import type { TerminalGroup } from "@/lib/terminalGroups";
 import {
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
@@ -36,6 +37,7 @@ import { resetTerminalPlacement, usePublishMainTerminalKeys } from "../terminalP
 import { MOUNTED_SHELL_TAB_LIMIT } from "./shellTabBudget";
 import { LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ } from "@/lib/permissionsApi";
 import { terminalsQueryKey } from "@/lib/terminals";
+import { readRecentWorkspaceFiles } from "@/lib/recentWorkspaceFiles";
 import { LOCAL_RECONNECT_DESCRIPTION, LOCAL_RECONNECT_TITLE } from "@/shell/ReconnectSessionDialog";
 import {
   isCommandAvailable,
@@ -46,6 +48,7 @@ import { usePullRequestListCounts } from "@/store/pullRequestListCounts";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 
 import type { WorkspacePlaceViewProps } from "./placeViews/WorkspacePlaceView";
+import { treeFileChosen } from "./placeViews/placeViewActions";
 import type { RecentPullRequestFacts } from "./recentPullRequestRow";
 import { SHELL_LIST_LIMIT_MS } from "./terminalTabConnection";
 import { OWNER_RECONNECT_HINT, VIEWER_RESUME_HINT } from "./TerminalTabStatus";
@@ -439,6 +442,23 @@ describe("the strip's Collapse right panel button", () => {
   });
 });
 
+describe("the New tab's Search text", () => {
+  afterEach(() => {
+    useFileFinderStore.setState({ availableSessionId: null, textSearchAvailable: false });
+  });
+
+  it("shows only where the session's files can be searched for text, not just found", async () => {
+    useFileFinderStore.setState({ availableSessionId: "s-files", textSearchAvailable: false });
+    renderPanels([{ conversationId: "s-files" }]);
+    act(() => void openWorkspaceNewTab("s-files"));
+    await screen.findByTestId("workspace-new-tab-page");
+    expect(screen.queryByRole("option", { name: /^Search text/ })).toBeNull();
+
+    act(() => useFileFinderStore.setState({ textSearchAvailable: true }));
+    expect(await screen.findByRole("option", { name: /^Search text/ })).toBeInTheDocument();
+  });
+});
+
 describe("All tabs' place in the strip", () => {
   const button = (name: string) => screen.getByRole("button", { name, hidden: true });
   const precedes = (first: Element, second: Element) =>
@@ -723,6 +743,36 @@ describe("WorkspaceTabsPanel and the Workspace settings", () => {
     });
     await waitFor(() => expect(hasTasks()).toBe(true));
     expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+  });
+});
+
+describe("recently opened files, for Go to File", () => {
+  it("lists a file opened from the Files tree, and from a Search result", async () => {
+    renderPanels([{ conversationId: "s-recent-files", showContentSearch: true }]);
+    const { store } = workspaceTabsSession("s-recent-files");
+    await act(async () => {
+      await store.open({ place: { kind: "files" } }, { opener: "user" });
+    });
+    await waitFor(() => expect(placeViews.latest.get("files:")).toBeDefined());
+    const tree = treeFileChosen("src/tree.ts");
+    if (tree.type !== "open") throw new Error("the tree opens its file");
+    await act(async () => {
+      placeViews.latest.get("files:")?.onOpen(tree.link, tree.options);
+    });
+    await waitFor(() =>
+      expect(readRecentWorkspaceFiles("s-recent-files")).toEqual(["src/tree.ts"]),
+    );
+
+    await act(async () => {
+      await store.open({ place: { kind: "search" } }, { opener: "user" });
+    });
+    await waitFor(() => expect(contentSearch.onFileSelect).toBeDefined());
+    await act(async () => {
+      contentSearch.onFileSelect?.("src/found.py", { line: 7 });
+    });
+    await waitFor(() =>
+      expect(readRecentWorkspaceFiles("s-recent-files")).toEqual(["src/found.py", "src/tree.ts"]),
+    );
   });
 });
 
@@ -1873,5 +1923,30 @@ describe("a browser tab's label", () => {
       }),
     );
     expect(await screen.findByRole("tab", { name: /Example docs/ })).toBeInTheDocument();
+  });
+});
+
+describe("WorkspaceTabsPanel warm-switch mask", () => {
+  it("parks rail focus on the placeholder while masked and restores it when the mask lifts", () => {
+    const { rerender } = renderPanels([{ conversationId: "conv_a", open: true }]);
+    const rail = document.querySelector<HTMLElement>('aside[aria-label="Workspace"]')!;
+    const inner = rail.querySelector<HTMLElement>("[data-workspace-panel-inner]")!;
+    const parked = rail.querySelector<HTMLElement>("button") ?? rail;
+    act(() => parked.focus());
+    expect(document.activeElement).toBe(parked);
+
+    rerender([{ conversationId: "conv_a", open: true, masked: true }]);
+
+    expect(inner).toHaveClass("[content-visibility:hidden]");
+    const placeholder = screen.getByText("Loading workspace…").parentElement!;
+    expect(document.activeElement).toBe(placeholder);
+
+    rerender([{ conversationId: "conv_a", open: true, masked: false }]);
+
+    expect(inner).not.toHaveClass("[content-visibility:hidden]");
+    expect(screen.queryByText("Loading workspace…")).toBeNull();
+    // Focus went back into the rail rather than falling to the page body.
+    expect(rail.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
   });
 });
