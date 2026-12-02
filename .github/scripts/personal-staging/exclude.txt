@@ -2,6 +2,3 @@
 #
 # PR numbers only. Blank lines and `#` comments are ignored. A listed PR is
 # held out of every ring's composition until removed.
-9138              # held out: upstream #14134 now ships its byte-range download backend; awaiting rescope
-11650             # held out: rewritten #6109 (6107e5cc) already resolves OMNIGENT_GENIE_PATH and ignores inline genie keys; flagged for closure (rebase-1130)
-13301             # held out: rewritten #6109 (6107e5cc) drops genie's per-turn model, so this picker's models would be ignored; flagged for closure (rebase-1130)
