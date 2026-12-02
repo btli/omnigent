@@ -1216,6 +1216,8 @@ function agentHasAdvancedSettings(
   return (
     agent?.harness != null &&
     agent.harness in brainHarnessLabels &&
+    // A headless CLI row (Genie) runs its own harness and model; it is not an SDK brain.
+    !isHeadlessCliHarness(agent) &&
     !nativeAgentHasCapability(agent, "permissionMode") &&
     !nativeAgentHasCapability(agent, "approvalMode") &&
     !nativeAgentHasCapability(agent, "cursorMode") &&
@@ -4212,7 +4214,11 @@ function NewChatLandingContent({
         devinPermissionMode;
       return [{ label: "Permission mode", value: devinValue }, ...routingRow];
     }
-    if (selectedAgent?.harness != null && selectedAgent.harness in brainHarnessLabelsAll) {
+    if (
+      selectedAgent?.harness != null &&
+      selectedAgent.harness in brainHarnessLabelsAll &&
+      !isHeadlessCliHarness(selectedAgent)
+    ) {
       const active = pickedHarness ?? selectedAgent.harness;
       return [{ label: "SDK", value: brainHarnessLabelsAll[active] ?? active }, ...routingRow];
     }
@@ -4506,6 +4512,13 @@ function NewChatLandingContent({
     },
     [effectiveAgentId],
   );
+  // A headless CLI row runs its own harness: clear an Agent SDK pick (Smart Routing
+  // included) that an older picker stored for it, so it cannot ride the launch.
+  useEffect(() => {
+    if (selectedAgent && isHeadlessCliHarness(selectedAgent) && pickedHarness !== null) {
+      handleSetPickedHarness(null, selectedAgent.id);
+    }
+  }, [selectedAgent, pickedHarness, handleSetPickedHarness]);
   const activeSdk = selectedAgentHasAdvancedSettings
     ? (pickedHarness ?? selectedAgent?.harness ?? null)
     : null;
@@ -4733,6 +4746,8 @@ function NewChatLandingContent({
     [...harnessEntries, ...agentEntries].map((agent) => {
       const native = nativeCodingAgentForAvailableAgent(agent);
       if (!native) {
+        // Genie's model is its own, so its row reads Default rather than its SDK label.
+        if (isHeadlessCliHarness(agent)) return [agent.id, "Default"];
         const harness = agent.id === effectiveAgentId ? pickedHarness : readLastHarness(agent.id);
         return [agent.id, brainHarnessLabelsAll[harness ?? agent.harness ?? ""] ?? "Default"];
       }
