@@ -79,6 +79,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "pull_requests_v2": False,
         "factory": False,
         "terminal_theme_colors": False,
+        "a2ui": False,
     }
 
 

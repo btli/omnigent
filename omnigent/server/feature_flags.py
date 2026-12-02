@@ -78,6 +78,7 @@ class Feature(StrEnum):
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
+    A2UI = "a2ui"
 
 
 class FeatureIntent(StrEnum):
@@ -496,6 +497,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Color terminal panes from the active theme, including custom themes",
         owner="web",
         review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.A2UI,
+        description="Let agents render interactive A2UI surfaces in the transcript",
+        owner="server",
+        review_by_release="0.29.0",
     ),
 )
 
