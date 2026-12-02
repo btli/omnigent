@@ -116,9 +116,14 @@ def _prepare_crdb_schema_transaction(connection: Any, version: Version) -> None:
     connection.execute(text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
 
 
-def _crdb_revisions_are_supported(db_uri: str, current: tuple[str, ...], head: str) -> bool:
-    """The applied branches together must include the CRDB baseline."""
-    if head in current:
+def _crdb_revision_is_supported(db_uri: str, current: str | tuple[str, ...], head: str) -> bool:
+    """Require every current branch to be on the supported CRDB migration segment.
+
+    A ring's side branch that forked below the baseline and is not joined yet
+    (e.g. a5363b7c9d2e) may sit beside a branch on that segment; a branch that
+    is itself an ancestor of the baseline still predates it.
+    """
+    if current == head:
         return True
     from alembic.script import ScriptDirectory
 
@@ -128,7 +133,17 @@ def _crdb_revisions_are_supported(db_uri: str, current: tuple[str, ...], head: s
     script = ScriptDirectory.from_config(_build_alembic_config(db_uri))
     revisions = script.iterate_revisions(head, CRDB_BASELINE_REVISION)
     supported = {revision.revision for revision in revisions} | {CRDB_BASELINE_REVISION}
-    return bool(set(current) & supported)
+    current_revisions = (current,) if isinstance(current, str) else current
+    if not current_revisions:
+        return False
+    if all(revision in supported for revision in current_revisions):
+        return True
+    predates = {
+        revision.revision for revision in script.iterate_revisions(CRDB_BASELINE_REVISION, "base")
+    } - supported
+    return any(revision in supported for revision in current_revisions) and not any(
+        revision in predates for revision in current_revisions
+    )
 
 
 def _start_or_resume_crdb_bootstrap(
@@ -284,7 +299,6 @@ def _initialize_or_verify_crdb_schema(engine: Engine, db_uri: str) -> None:
     from omnigent.db.utils import (
         _build_alembic_config,
         _get_current_db_revision,
-        _get_current_db_revisions,
         _get_head_db_revision,
         _run_migrations,
         _verify_db_revision_is_supported,
@@ -293,12 +307,11 @@ def _initialize_or_verify_crdb_schema(engine: Engine, db_uri: str) -> None:
     version = _crdb_server_version(engine)
     _verify_crdb_read_committed(engine, version)
     head = _get_head_db_revision(db_uri)
-    revisions = _get_current_db_revisions(engine)
-    current = revisions[0] if len(revisions) == 1 else revisions
+    current = _get_current_db_revision(engine)
     tables = set(inspect(engine).get_table_names())
     expected = set(OmnigentBase.metadata.tables) | set(ConversationBase.metadata.tables)
 
-    if not revisions:
+    if current is None:
         _start_or_resume_crdb_bootstrap(engine, version, tables, expected, head)
         with query_name_scope("omnigent.database.bootstrap_cockroachdb"):
             with engine.connect() as connection:
@@ -329,14 +342,13 @@ def _initialize_or_verify_crdb_schema(engine: Engine, db_uri: str) -> None:
             _finish_crdb_bootstrap(engine, version)
         return
 
-    for revision in revisions:
-        _verify_db_revision_is_supported(db_uri, revision, head)
-    if not _crdb_revisions_are_supported(db_uri, revisions, head):
+    _verify_db_revision_is_supported(db_uri, current, head)
+    if not _crdb_revision_is_supported(db_uri, current, head):
         raise RuntimeError(
             f"CockroachDB schema revision {current!r} predates Omnigent's CRDB "
             f"baseline {CRDB_BASELINE_REVISION!r}. Use a new empty database."
         )
-    if revisions != (head,):
+    if current != head:
         _logger.warning(
             "CockroachDB schema is out of date (found revision %r, expected %r); "
             "attempting automatic migration.",
