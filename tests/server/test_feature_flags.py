@@ -80,6 +80,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "pull_requests_v2": False,
         "factory": False,
         "host_stats": False,
+        "a2ui": False,
     }
 
 
