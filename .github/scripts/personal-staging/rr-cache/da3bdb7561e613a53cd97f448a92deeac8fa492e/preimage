@@ -1,5 +1,19 @@
-import { ChevronRightIcon, FolderIcon, FolderOpenIcon, UploadIcon } from "lucide-react";
+<<<<<<<
+import { ChevronRightIcon, FolderIcon, FolderOpenIcon } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+=======
+import { ChevronRightIcon, FolderIcon, FolderOpenIcon, UploadIcon } from "lucide-react";
+import {
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+>>>>>>>
 import type { RefObject } from "react";
 import {
   droppedUploadFiles,
@@ -33,7 +47,8 @@ import { CopyPathButton } from "./CopyPathButton";
 import { FileDownloadButton } from "./FileDownloadButton";
 import { RevealBaseContext } from "./RevealInFileManager";
 import { FileRowActions, type FileRowInfo } from "./FileRowActions";
-import { useCursorTooltip } from "./useCursorTooltip";
+import { FileEditedTime } from "./FileEditedTime";
+import { FileRowTooltip } from "./FileRowTooltip";
 import { WorkspaceFileIcon } from "./WorkspaceFileIcon";
 
 // VS Code–style indentation: folder chevron and file icon share the same x
@@ -580,7 +595,7 @@ function FolderTreeInner({
     setExpandedPaths(new Set(initial));
   }, [cacheKey, treeFiles]);
 
-  // Map from file path → change status, for file-level badges in the tree.
+  // Share change metadata between the tree and search rows.
   const changedFileMap = useMemo<Map<string, WorkspaceChangedFile>>(() => {
     return new Map(scopedChangedFiles.map((file) => [file.path, file]));
   }, [scopedChangedFiles]);
@@ -862,6 +877,7 @@ function FolderTreeInner({
               onNavigateDir={onNavigateDir}
               conversationId={conversationId}
               changedFileMap={changedFileMap}
+              showModifiedAt={sort === "recent"}
               browseLocation={browseLocation}
               onOpenInfo={onOpenInfo}
             />
@@ -946,6 +962,7 @@ function FolderTreeInner({
                   onTogglePath={togglePath}
                   changedFileMap={changedFileMap}
                   dirtyDirMap={dirtyDirMap}
+                  showModifiedAt={sort === "recent"}
                   onNavigateDir={onNavigateDir}
                   browseLocation={browseLocation}
                   onOpenInfo={onOpenInfo}
@@ -979,31 +996,21 @@ function FolderTreeInner({
 // FileRowItem — shared file-row shell used by both tree and search modes
 // ---------------------------------------------------------------------------
 
-/**
- * Renders a single file list item with icon, label, optional status badge,
- * optional file size, and a hover download button.
- *
- * Used by both SearchResultRow (flat search results, full-path label with
- * rtl truncation) and TreeFileRow (tree leaf nodes, filename-only label
- * with depth-based indentation).  Keeping the DOM structure in one place
- * prevents the two views from drifting apart over time.
- */
+/** Search rows display a path and tree leaves display an indented filename. */
 function FileRowItem({
-  path,
+  file,
   name,
   displayLabel,
   labelIsPath = false,
   depth = 0,
-  fileStatus,
-  bytes,
-  modifiedAt,
+  changedFile,
+  showModifiedAt,
   onFileSelect,
   conversationId,
   browseLocation,
   onOpenInfo,
 }: {
-  /** Path relative to the current browse location. */
-  path: string;
+  file: WorkspaceFile;
   name: string;
   /** Text shown in the label span — full path for search results, filename for tree. */
   displayLabel: string;
@@ -1013,26 +1020,27 @@ function FileRowItem({
    *  results pass 0 for a flat, guide-less list. The file icon sits in the
    *  same column as a folder's chevron at this depth. */
   depth?: number;
-  fileStatus: WorkspaceChangedFile | undefined;
-  bytes: number | null;
-  modifiedAt: number | null;
+  changedFile: WorkspaceChangedFile | undefined;
+  showModifiedAt: boolean;
   onFileSelect: (path: string) => void;
   conversationId: string | undefined;
   browseLocation: string;
   onOpenInfo?: (info: FileRowInfo, returnFocus: HTMLElement | null) => void;
 }) {
+  const { path, bytes, modified_at: modifiedAt } = file;
+  const fileStatus = changedFile?.status;
   const canonicalPath = joinBrowseLocation(browseLocation, path);
-  const isDeleted = fileStatus?.status === "deleted";
+  const isDeleted = fileStatus === "deleted";
   const fileColorClass =
-    fileStatus?.status === "created"
+    fileStatus === "created"
       ? "text-green-500 dark:text-green-400"
-      : fileStatus?.status === "modified"
+      : fileStatus === "modified"
         ? "text-amber-500 dark:text-amber-400"
         : undefined;
-  const { handlers, tooltip } = useCursorTooltip(canonicalPath);
 
   return (
     <li className="list-none">
+<<<<<<<
       <FileRowActions
         name={name}
         actionName={labelIsPath ? displayLabel : name}
@@ -1044,17 +1052,26 @@ function FileRowItem({
         isDeleted={isDeleted}
         bytes={bytes}
         modifiedAt={modifiedAt}
-        status={fileStatus?.status}
-        linesAdded={fileStatus?.lines_added}
-        linesRemoved={fileStatus?.lines_removed}
+        status={fileStatus}
+        linesAdded={changedFile?.lines_added}
+        linesRemoved={changedFile?.lines_removed}
         onOpenInfo={onOpenInfo ?? (() => {})}
+=======
+      <div
+        onContextMenu={reveal.onContextMenu}
+        data-drop-dir={path.split("/").slice(0, -1).join("/")}
+        className={cn(
+          "group relative flex w-full min-w-0 items-center gap-1.5 rounded-md py-0.5 pr-1",
+          isDeleted ? "opacity-50" : "hover:bg-muted",
+        )}
+        style={{ paddingLeft: `${indentFor(depth)}px` }}
+>>>>>>>
       >
         {(rowRef, actionsOpen) => (
           <div
             ref={rowRef}
             data-actions-open={actionsOpen}
             tabIndex={-1}
-            data-drop-dir={path.split("/").slice(0, -1).join("/")}
             className={cn(
               "group relative flex w-full min-w-0 select-none items-center gap-1.5 rounded-md py-0.5 pr-1 [-webkit-touch-callout:none]",
               isDeleted ? "opacity-50" : "hover:bg-muted",
@@ -1062,53 +1079,76 @@ function FileRowItem({
             style={{ paddingLeft: `${indentFor(depth)}px` }}
           >
             <IndentGuides depth={depth} />
-            <button
-              type="button"
-              className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
-              onClick={() => !isDeleted && onFileSelect(path)}
-              disabled={isDeleted}
+            <FileRowTooltip
+              path={canonicalPath}
+              status={fileStatus}
+              linesAdded={changedFile?.lines_added}
+              linesRemoved={changedFile?.lines_removed}
+              modifiedAt={modifiedAt}
+              bytes={bytes}
             >
-              <WorkspaceFileIcon path={path} />
-              <span
+              <button
+                type="button"
                 className={cn(
-                  "min-w-0 flex-1 truncate text-ui",
-                  labelIsPath && "[direction:rtl]",
-                  isDeleted && "line-through",
-                  fileColorClass,
+                  "flex min-w-0 flex-1 items-center gap-2 text-left",
+                  isDeleted ? "cursor-default" : "cursor-pointer",
                 )}
-                {...handlers}
+                onClick={() => !isDeleted && onFileSelect(path)}
+                aria-disabled={isDeleted}
               >
-                {labelIsPath ? <bdi>{displayLabel}</bdi> : displayLabel}
-              </span>
-              {fileStatus && (
-                // Centred in the shared status column so the A/M/D badge lands in
-                // the same x as a directory row's dirty dot.
+                <WorkspaceFileIcon path={path} />
                 <span
-                  className={cn("flex shrink-0 items-center justify-center", ROW_STATUS_SLOT_CLASS)}
+                  className={cn(
+                    "min-w-0 flex-1 truncate text-ui",
+                    labelIsPath && "[direction:rtl]",
+                    isDeleted && "line-through",
+                    fileColorClass,
+                  )}
                 >
+                  {labelIsPath ? <bdi>{displayLabel}</bdi> : displayLabel}
+                </span>
+                {fileStatus && (
+                  // Centred in the shared status column so the A/M/D badge lands in
+                  // the same x as a directory row's dirty dot.
                   <span
                     className={cn(
-                      "rounded px-1 py-0.5 font-mono text-[10px]",
-                      isDeleted
-                        ? "bg-destructive/10 text-destructive"
-                        : fileStatus.status === "created"
-                          ? "bg-green-500/10 text-green-600 dark:text-green-400"
-                          : "bg-amber-500/10 text-amber-600 dark:text-amber-400",
+                      "flex shrink-0 items-center justify-center",
+                      ROW_STATUS_SLOT_CLASS,
                     )}
-                    title={gitStatusLabel(fileStatus.status)}
                   >
-                    {gitStatusLetter(fileStatus.status)}
+                    <span
+                      className={cn(
+                        "rounded px-1 py-0.5 font-mono text-[10px]",
+                        isDeleted
+                          ? "bg-destructive/10 text-destructive"
+                          : fileStatus === "created"
+                            ? "bg-green-500/10 text-green-600 dark:text-green-400"
+                            : "bg-amber-500/10 text-amber-600 dark:text-amber-400",
+                      )}
+                      title={gitStatusLabel(fileStatus)}
+                    >
+                      {gitStatusLetter(fileStatus)}
+                    </span>
                   </span>
-                </span>
-              )}
-            </button>
+                )}
+              </button>
+            </FileRowTooltip>
             {/* One trailing column, always rendered so every row (directories
             included) shares it: metadata at rest, the copy/download pair on
             hover. */}
             <span
               className={cn("relative flex shrink-0 items-center justify-end", ROW_META_SLOT_CLASS)}
             >
-              {bytes !== null && !isDeleted && (
+              {showModifiedAt && modifiedAt !== null ? (
+                <span
+                  className={cn(
+                    "w-14 shrink-0 text-right group-has-[:focus-visible]:invisible",
+                    actionsOpen && "invisible",
+                  )}
+                >
+                  <FileEditedTime modifiedAt={modifiedAt} />
+                </span>
+              ) : bytes !== null && !isDeleted ? (
                 <span
                   className={cn(
                     "w-14 shrink-0 text-right text-muted-foreground text-sm group-hover:invisible group-has-[:focus-visible]:invisible",
@@ -1117,7 +1157,7 @@ function FileRowItem({
                 >
                   {formatBytes(bytes)}
                 </span>
-              )}
+              ) : null}
               <span className="absolute inset-0 flex items-center justify-end gap-1">
                 {!isDeleted && conversationId ? (
                   <FileDownloadButton conversationId={conversationId} path={canonicalPath} />
@@ -1130,7 +1170,6 @@ function FileRowItem({
           </div>
         )}
       </FileRowActions>
-      {tooltip}
     </li>
   );
 }
@@ -1146,6 +1185,7 @@ function SearchResultRow({
   onNavigateDir,
   conversationId,
   changedFileMap,
+  showModifiedAt,
   browseLocation,
   onOpenInfo,
 }: {
@@ -1156,6 +1196,7 @@ function SearchResultRow({
   onNavigateDir?: (path: string) => void;
   conversationId: string | undefined;
   changedFileMap: Map<string, WorkspaceChangedFile>;
+  showModifiedAt: boolean;
   browseLocation: string;
   onOpenInfo?: (info: FileRowInfo, returnFocus: HTMLElement | null) => void;
 }) {
@@ -1172,13 +1213,12 @@ function SearchResultRow({
   }
   return (
     <FileRowItem
-      path={file.path}
+      file={file}
       name={file.name}
       displayLabel={file.path}
       labelIsPath={true}
-      fileStatus={changedFileMap.get(file.path)}
-      bytes={file.bytes}
-      modifiedAt={file.modified_at}
+      changedFile={changedFileMap.get(file.path)}
+      showModifiedAt={showModifiedAt}
       onFileSelect={onFileSelect}
       conversationId={conversationId}
       browseLocation={browseLocation}
@@ -1213,6 +1253,7 @@ function SearchDirRow({
   const canonicalPath = joinBrowseLocation(browseLocation, file.path);
   return (
     <li className="list-none">
+<<<<<<<
       <FileRowActions
         name={file.name}
         actionName={file.path}
@@ -1223,13 +1264,18 @@ function SearchDirRow({
         modifiedAt={file.modified_at}
         onBrowse={() => (onNavigateDir ? onNavigateDir(file.path) : onRevealDir(file.path))}
         onOpenInfo={onOpenInfo ?? (() => {})}
+=======
+      <div
+        onContextMenu={reveal.onContextMenu}
+        data-drop-dir={file.path}
+        className="group relative flex w-full min-w-0 items-center gap-1.5 rounded-md py-0.5 pr-1 pl-2 hover:bg-muted"
+>>>>>>>
       >
         {(rowRef, actionsOpen) => (
           <div
             ref={rowRef}
             data-actions-open={actionsOpen}
             tabIndex={-1}
-            data-drop-dir={file.path}
             className="group relative flex w-full min-w-0 select-none items-center gap-1.5 rounded-md py-0.5 pr-1 pl-2 hover:bg-muted [-webkit-touch-callout:none]"
           >
             <button
@@ -1258,44 +1304,6 @@ function SearchDirRow({
 }
 
 // ---------------------------------------------------------------------------
-// TreeFileRow — file leaf node with hover download button
-// ---------------------------------------------------------------------------
-
-function TreeFileRow({
-  node,
-  depth,
-  onFileSelect,
-  conversationId,
-  fileStatus,
-  browseLocation,
-  onOpenInfo,
-}: {
-  node: FileNode;
-  depth: number;
-  onFileSelect: (path: string) => void;
-  conversationId: string | undefined;
-  fileStatus: WorkspaceChangedFile | undefined;
-  browseLocation: string;
-  onOpenInfo?: (info: FileRowInfo, returnFocus: HTMLElement | null) => void;
-}) {
-  return (
-    <FileRowItem
-      path={node.file.path}
-      name={node.name}
-      displayLabel={node.name}
-      depth={depth}
-      fileStatus={fileStatus}
-      bytes={node.file.bytes}
-      modifiedAt={node.file.modified_at}
-      onFileSelect={onFileSelect}
-      conversationId={conversationId}
-      browseLocation={browseLocation}
-      onOpenInfo={onOpenInfo}
-    />
-  );
-}
-
-// ---------------------------------------------------------------------------
 // TreeNodeRow
 // ---------------------------------------------------------------------------
 
@@ -1315,6 +1323,7 @@ const TreeNodeRow = memo(function TreeNodeRow({
   onTogglePath,
   changedFileMap,
   dirtyDirMap,
+  showModifiedAt,
   onNavigateDir,
   browseLocation,
   onOpenInfo,
@@ -1330,6 +1339,7 @@ const TreeNodeRow = memo(function TreeNodeRow({
   onTogglePath: (path: string) => void;
   changedFileMap: Map<string, WorkspaceChangedFile>;
   dirtyDirMap: Map<string, WorkspaceChangedFile["status"]>;
+  showModifiedAt: boolean;
   onNavigateDir?: (relativePath: string) => void;
   browseLocation: string;
   onOpenInfo?: (info: FileRowInfo, returnFocus: HTMLElement | null) => void;
@@ -1339,12 +1349,15 @@ const TreeNodeRow = memo(function TreeNodeRow({
 }) {
   if (node.type === "file") {
     return (
-      <TreeFileRow
-        node={node}
+      <FileRowItem
+        file={node.file}
+        name={node.name}
+        displayLabel={node.name}
         depth={depth}
         onFileSelect={onFileSelect}
         conversationId={conversationId}
-        fileStatus={changedFileMap.get(node.file.path)}
+        changedFile={changedFileMap.get(node.file.path)}
+        showModifiedAt={showModifiedAt}
         browseLocation={browseLocation}
         onOpenInfo={onOpenInfo}
       />
@@ -1365,6 +1378,7 @@ const TreeNodeRow = memo(function TreeNodeRow({
   return (
     // The row is a div so the copy control can remain a sibling of the folder
     // toggle rather than nesting one button inside another.
+<<<<<<<
     <FileRowActions
       name={node.name}
       path={canonicalPath}
@@ -1381,12 +1395,8 @@ const TreeNodeRow = memo(function TreeNodeRow({
           ref={rowRef}
           data-actions-open={actionsOpen}
           tabIndex={-1}
-          data-drop-dir={node.path}
-          data-drop-folder=""
-          data-upload-hover={dropHighlighted ? "" : undefined}
           className={cn(
-            "group relative flex w-full min-w-0 select-none items-center gap-1.5 rounded-md py-0.5 pr-1 [-webkit-touch-callout:none]",
-            dropHighlighted ? "bg-info/10" : "hover:bg-muted",
+            "group relative flex w-full min-w-0 select-none items-center gap-1.5 rounded-md py-0.5 pr-1 hover:bg-muted [-webkit-touch-callout:none]",
             // Reveal flash: reuse the chat nav-jump ring pulse so a folder opened
             // from search catches the eye briefly, then settles.
             highlighted && "animate-user-msg-flash",
@@ -1400,18 +1410,72 @@ const TreeNodeRow = memo(function TreeNodeRow({
             onClick={() => onTogglePath(node.path)}
             onDoubleClick={onNavigateDir ? () => onNavigateDir(node.path) : undefined}
             aria-expanded={open}
+=======
+    <div
+      onContextMenu={reveal.onContextMenu}
+      data-drop-dir={node.path}
+      data-drop-folder=""
+      data-upload-hover={dropHighlighted ? "" : undefined}
+      className={cn(
+        "group relative flex w-full min-w-0 items-center gap-1.5 rounded-md py-0.5 pr-1",
+        dropHighlighted ? "bg-info/10" : "hover:bg-muted",
+        // Reveal flash: reuse the chat nav-jump ring pulse so a folder opened
+        // from search catches the eye briefly, then settles.
+        highlighted && "animate-user-msg-flash",
+      )}
+      style={{ paddingLeft: `${indentFor(depth)}px` }}
+    >
+      <IndentGuides depth={depth} />
+      <button
+        type="button"
+        className="group/folder flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+        onClick={() => onTogglePath(node.path)}
+        onDoubleClick={onNavigateDir ? () => onNavigateDir(node.path) : undefined}
+        aria-expanded={open}
+      >
+        <span className="relative flex size-3.5 shrink-0 items-center justify-center">
+          <span
+            className={cn(
+              "flex transition-opacity",
+              !dropHighlighted &&
+                "group-hover/folder:opacity-0 group-focus-visible/folder:opacity-0",
+            )}
+          >
+            {dropHighlighted ? (
+              <UploadIcon className="size-3.5 text-foreground" />
+            ) : open ? (
+              <FolderOpenIcon className="size-3.5 text-muted-foreground" />
+            ) : (
+              <FolderIcon className="size-3.5 text-muted-foreground" />
+            )}
+          </span>
+          <ChevronRightIcon
+            className={cn(
+              "absolute size-3.5 text-muted-foreground opacity-0 transition-[transform,opacity]",
+              !dropHighlighted &&
+                "group-hover/folder:opacity-100 group-focus-visible/folder:opacity-100",
+              open && "rotate-90",
+            )}
+          />
+        </span>
+        <span
+          className={cn(
+            "min-w-0 flex-1 truncate text-ui",
+            dirDotClass,
+            dropHighlighted && "text-foreground",
+          )}
+        >
+          {node.name}/
+        </span>
+        {dirStatus && (
+          <span
+            className={cn("flex shrink-0 items-center justify-center", ROW_STATUS_SLOT_CLASS)}
+            aria-hidden
+>>>>>>>
           >
             <span className="relative flex size-3.5 shrink-0 items-center justify-center">
-              <span
-                className={cn(
-                  "flex transition-opacity",
-                  !dropHighlighted &&
-                    "group-hover/folder:opacity-0 group-focus-visible/folder:opacity-0",
-                )}
-              >
-                {dropHighlighted ? (
-                  <UploadIcon className="size-3.5 text-foreground" />
-                ) : open ? (
+              <span className="flex transition-opacity group-hover/folder:opacity-0 group-focus-visible/folder:opacity-0">
+                {open ? (
                   <FolderOpenIcon className="size-3.5 text-muted-foreground" />
                 ) : (
                   <FolderIcon className="size-3.5 text-muted-foreground" />
@@ -1419,22 +1483,12 @@ const TreeNodeRow = memo(function TreeNodeRow({
               </span>
               <ChevronRightIcon
                 className={cn(
-                  "absolute size-3.5 text-muted-foreground opacity-0 transition-[transform,opacity]",
-                  !dropHighlighted &&
-                    "group-hover/folder:opacity-100 group-focus-visible/folder:opacity-100",
+                  "absolute size-3.5 text-muted-foreground opacity-0 transition-[transform,opacity] group-hover/folder:opacity-100 group-focus-visible/folder:opacity-100",
                   open && "rotate-90",
                 )}
               />
             </span>
-            <span
-              className={cn(
-                "min-w-0 flex-1 truncate text-ui",
-                dirDotClass,
-                dropHighlighted && "text-foreground",
-              )}
-            >
-              {node.name}/
-            </span>
+            <span className={cn("min-w-0 flex-1 truncate text-ui", dirDotClass)}>{node.name}/</span>
             {dirStatus && (
               <span
                 className={cn("flex shrink-0 items-center justify-center", ROW_STATUS_SLOT_CLASS)}

@@ -11,6 +11,9 @@ from bisect import bisect_right
 from pathlib import Path
 
 POLICY_FILES = frozenset({"dev/lint/lint_reference_policy.py"})
+# Personal-staging rerere seeds store whole files: a seed line that repeats a line
+# tracked elsewhere at the same revision copies existing text and adds no reference.
+RERERE_SEED_PREFIX = ".github/scripts/personal-staging/rr-cache/"
 PROHIBITED_NAMES = frozenset(
     {
         "arca",
@@ -86,6 +89,27 @@ def violates(text: str) -> bool:
 
 def git(root: Path, *args: str) -> bytes:
     return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True).stdout
+
+
+def _tracked_elsewhere(root: Path, revision: str | None, line: str) -> bool:
+    """Whether *line* is a whole line of a tracked file outside the rerere seeds."""
+    tree = ["-e", line, revision] if revision else ["--cached", "-e", line]
+    result = subprocess.run(
+        [
+            "git",
+            "grep",
+            "-h",
+            "-F",
+            "--no-color",
+            *tree,
+            "--",
+            ".",
+            f":(exclude){RERERE_SEED_PREFIX}",
+        ],
+        cwd=root,
+        capture_output=True,
+    )
+    return line in result.stdout.decode("utf-8", errors="replace").split("\n")
 
 
 def check(
@@ -181,9 +205,19 @@ def check(
                     line_number += 1
                 elif line_number is not None and line.startswith(" "):
                     line_number += 1
+        flagged = violation_lines & added_lines
+        if path.startswith(RERERE_SEED_PREFIX):
+            seed_lines = contents.decode("utf-8", errors="replace").split("\n")
+            flagged = {
+                line_number
+                for line_number in flagged
+                if not _tracked_elsewhere(
+                    root, revisions[1] if base else None, seed_lines[line_number - 1]
+                )
+            }
         findings.extend(
             f"{path}:{line_number}: prohibited reference in added text"
-            for line_number in sorted(violation_lines & added_lines)
+            for line_number in sorted(flagged)
         )
     return findings
 
