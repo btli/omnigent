@@ -436,3 +436,24 @@ def test_hook_and_ci_enforce_policy(repository: Path, prohibited_name: str, base
         assert result.returncode == 1
         assert "notes.txt:1: prohibited reference" in result.stdout
         assert "upstream.txt" not in result.stdout
+
+
+def test_rerere_seeds_only_report_text_not_tracked_elsewhere(
+    repository: Path, prohibited_name: str
+) -> None:
+    base = git(repository, "rev-parse", "HEAD").decode().strip()
+    seed = repository / policy.RERERE_SEED_PREFIX / "0123abcd"
+    seed.mkdir(parents=True)
+    # The seed copies existing.txt's line verbatim and adds one line of its own.
+    (seed / "preimage").write_text(
+        f"{prohibited_name}\n<<<<<<<\nnew {prohibited_name} text\n>>>>>>>\n", encoding="utf-8"
+    )
+    (repository / "elsewhere.txt").write_text(f"also {prohibited_name}\n", encoding="utf-8")
+    git(repository, "add", ".")
+    expected = [
+        f"{policy.RERERE_SEED_PREFIX}0123abcd/preimage:3: prohibited reference in added text",
+        "elsewhere.txt:1: prohibited reference in added text",
+    ]
+    assert check(repository) == expected
+    git(repository, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "seed")
+    assert check(repository, base, "HEAD") == expected
