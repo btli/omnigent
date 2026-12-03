@@ -1457,6 +1457,18 @@ function remarkLeadingCommand(token: string) {
   };
 }
 
+/** Replaces each link, written or a bare URL, with its text. */
+function remarkLinksAsText() {
+  const visit = (node: MarkdownNode) => {
+    if (!node.children) return;
+    node.children.forEach(visit);
+    node.children = node.children.flatMap((child) =>
+      child.type === "link" || child.type === "linkReference" ? (child.children ?? []) : [child],
+    );
+  };
+  return visit;
+}
+
 /** Turns raw HTML nodes into text nodes holding the same source. */
 function remarkHtmlAsText() {
   const visit = (node: MarkdownNode) => {
@@ -1484,6 +1496,8 @@ function remarkHtmlAsText() {
  * When `literalHtml` is set, raw HTML shows as written instead of rendering,
  * so markup or comments in a tool's text can't hide part of it.
  *
+ * When `linksAsText` is set, links, written or bare URLs, show as their text.
+ *
  * When `linkPullRequestRefs` is set, `#1234`, `PR 1234` and `owner/repo#12` link to the
  * PR in the session's repo. Opt-in because tool output often contains non-PR `#N`.
  *
@@ -1494,6 +1508,7 @@ export function FilePathAwareMessageResponse({
   children,
   breaks = false,
   literalHtml = false,
+  linksAsText = false,
   leadingCommand,
   isStreaming = false,
   linkPullRequestRefs = false,
@@ -1505,6 +1520,7 @@ export function FilePathAwareMessageResponse({
 }: React.ComponentProps<typeof MessageResponse> & {
   breaks?: boolean;
   literalHtml?: boolean;
+  linksAsText?: boolean;
   linkPullRequestRefs?: boolean | PullRequestRefOptions;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
@@ -1529,6 +1545,7 @@ export function FilePathAwareMessageResponse({
     () =>
       breaks ||
       literalHtml ||
+      linksAsText ||
       linkPullRequestRefs ||
       mentionForms.length > 0 ||
       leadingCommand !== undefined
@@ -1559,13 +1576,22 @@ export function FilePathAwareMessageResponse({
                 ]
               : []),
             ...(literalHtml ? [remarkHtmlAsText] : []),
+            ...(linksAsText ? [remarkLinksAsText] : []),
             ...(leadingCommand !== undefined
               ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
               : []),
             ...(breaks ? [remarkBreaks] : []),
           ]
         : undefined,
-    [breaks, literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker, leadingCommand],
+    [
+      breaks,
+      literalHtml,
+      linksAsText,
+      linkPullRequestRefs,
+      mentionForms,
+      personMentionMarker,
+      leadingCommand,
+    ],
   );
   const finalRehypePlugins = useMemo(
     () => [
@@ -1658,6 +1684,7 @@ export function ProseMarkdown({
   personMentions,
   roleMentions,
   linkPullRequestRefs,
+  linksAsText = false,
 }: {
   children: string;
   className?: string;
@@ -1666,12 +1693,15 @@ export function ProseMarkdown({
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
   linkPullRequestRefs?: boolean | PullRequestRefOptions;
+  /** Show links as their text, for content that must not navigate anywhere. */
+  linksAsText?: boolean;
 }) {
   return (
     <FilePathAwareMessageResponse
       mode="static"
       breaks
       literalHtml
+      linksAsText={linksAsText}
       components={components}
       allowWorkspaceImages={allowWorkspaceImages}
       personMentions={personMentions}
