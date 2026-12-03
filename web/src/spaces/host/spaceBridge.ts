@@ -4,13 +4,16 @@
 // this only refuses what it can refuse early and never widens what the server allows.
 
 import { SpaceApiError } from "../api/spaceApi";
+import type { SpaceWatchCache, SpaceWatchCacheContext } from "./spaceWatchCache";
 import type {
   SpaceCapability,
   SpaceErrorCode,
+  SpaceCachedRead,
   SpaceInitContext,
   SpaceMethod,
   SpaceNavigationDisplay,
   SpaceNavigationMethod,
+  SpacePendingInputItem,
   SpaceRequestMessage,
   SpaceSessionListRequest,
   SpaceViewerSession,
@@ -19,6 +22,7 @@ import type {
 } from "../sdk/spaceProtocol";
 import {
   SPACE_LIMITS,
+  SPACE_MUTATING_METHODS,
   SPACE_METHOD_CAPABILITY,
   SPACE_NAVIGATION_DISPLAYS,
   SPACE_PROTOCOL_VERSION,
@@ -101,6 +105,24 @@ export interface StartSpaceBridgeOptions {
     items: SpaceViewerSession[];
     nextCursor: string | null;
   } | null>;
+  /**
+   * Answers `sessions.v1.pendingInput` and `sessions.v1.showPendingInput`. `read` resolves `null`
+   * when the viewer does not let the space see their sessions. `show` opens the session's own
+   * answer UI beside `rect` and resolves a token that `pendingInputClosed` later names; throw a
+   * `BridgeError` to refuse it. Without it, both calls are refused.
+   */
+  pendingInput?: {
+    read: (signal: AbortSignal) => Promise<SpacePendingInputItem[] | null>;
+    show: (
+      request: SpacePendingInputShowRequest,
+      signal: AbortSignal,
+    ) => Promise<{ token: string }>;
+  };
+  /**
+   * Keeps what the frame's watches read for a later frame, and forgets it when the frame writes
+   * data or a fresh read fails. `context` names everything a later frame must match.
+   */
+  watchCache?: { cache: SpaceWatchCache; context: SpaceWatchCacheContext };
   onRevisionChanged?: () => void;
   onClosed?: (reason: SpaceBridgeCloseReason) => void;
   now?: () => number;
@@ -110,6 +132,10 @@ export interface SpaceBridge {
   dispose: () => void;
   /** Tells the frame whether the viewer's space session is being created now. */
   setAgentStarting: (starting: boolean) => void;
+  /** Tells a frame that subscribed which sessions wait for the viewer's answer, when that changed. */
+  setPendingInput: (items: SpacePendingInputItem[]) => void;
+  /** Tells the frame that the answer UI `token` names closed. */
+  pendingInputClosed: (token: string, answered: boolean) => void;
 }
 
 const MAX_ERROR_MESSAGE_LENGTH = 500;
@@ -190,6 +216,47 @@ export function toSessionListRequest(params: Record<string, unknown>): SpaceSess
   return params.after === undefined
     ? { limit }
     : { limit, after: requireString(params, "after", 128) };
+}
+
+/** Validates a `sessions.v1.pendingInput` call: `subscribe` keeps the frame told of changes. */
+export function toPendingInputRequest(params: Record<string, unknown>): { subscribe: boolean } {
+  requireKeys(params, [], ["subscribe"]);
+  if (params.subscribe !== undefined && typeof params.subscribe !== "boolean") {
+    throw new BridgeError("INVALID_ARGUMENT", '"subscribe" must be a boolean');
+  }
+  return { subscribe: params.subscribe === true };
+}
+
+/** A `sessions.v1.showPendingInput` call: whose answer UI, beside what (in the frame's viewport). */
+export interface SpacePendingInputShowRequest {
+  sessionId: string;
+  rect: { x: number; y: number; width: number; height: number };
+}
+
+/** Validates a `sessions.v1.showPendingInput` call. */
+export function toPendingInputShowRequest(
+  params: Record<string, unknown>,
+): SpacePendingInputShowRequest {
+  requireKeys(params, ["sessionId", "rect"]);
+  const sessionId = params.sessionId;
+  if (typeof sessionId !== "string" || !SESSION_ID.test(sessionId)) {
+    throw new BridgeError("INVALID_ARGUMENT", '"sessionId" must be a session ID');
+  }
+  const rect = params.rect;
+  if (
+    !isRecord(rect) ||
+    Object.keys(rect).some((key) => !["x", "y", "width", "height"].includes(key)) ||
+    !finiteNumber(rect.x) ||
+    !finiteNumber(rect.y) ||
+    !finiteNumber(rect.width) ||
+    !finiteNumber(rect.height)
+  ) {
+    throw new BridgeError("INVALID_ARGUMENT", '"rect" must be the anchor element\'s box');
+  }
+  return {
+    sessionId,
+    rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+  };
 }
 
 function requireDisplay<T extends SpaceNavigationDisplay>(
@@ -447,6 +514,8 @@ export function toRpcParams(
       }
       return result;
     }
+    case "sessions.v1.pendingInput":
+    case "sessions.v1.showPendingInput":
     case "navigation.v1.newSession":
     case "navigation.v1.openSession":
     case "navigation.v1.newAutomation":
@@ -501,6 +570,8 @@ export function toSdkResult(method: SpaceMethod, result: unknown): unknown {
       return { id: result.id, version: result.version, deleted: true };
     case "sessions.v1.list":
       return isRecord(result) ? snakeToCamelKeys(result) : result;
+    case "sessions.v1.pendingInput":
+    case "sessions.v1.showPendingInput":
     case "navigation.v1.newSession":
     case "navigation.v1.openSession":
     case "navigation.v1.newAutomation":
@@ -576,6 +647,28 @@ export function toWireError(error: unknown): SpaceWireError {
   return { code: "INTERNAL", message: "The request failed." };
 }
 
+/** Whether a response may be sent; the cache keeps only pages the frame receives. */
+function fitsMessageBudget(message: SpaceResponseMessage): boolean {
+  const size = serializedByteLength(message);
+  return size !== undefined && size <= SPACE_LIMITS.maxMessageBytes;
+}
+
+function isKeptWatchRead(
+  message: SpaceRequestMessage,
+  rpcParams: Record<string, unknown>,
+): boolean {
+  return (
+    message.method === "data.v1.list" && message.watch === true && rpcParams.cursor === undefined
+  );
+}
+
+function keptParams(rpcParams: Record<string, unknown>): SpaceCachedRead["params"] {
+  return {
+    collection: rpcParams.collection as string,
+    ...(rpcParams.limit === undefined ? {} : { limit: rpcParams.limit as number }),
+  };
+}
+
 export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge {
   const {
     port,
@@ -586,6 +679,8 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     actionProgress,
     onSelection,
     listSessions,
+    pendingInput,
+    watchCache,
     onRevisionChanged,
     onClosed,
   } = options;
@@ -596,13 +691,15 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
   let violations = 0;
   let closed = false;
   let revisionChanged = false;
+  // Whether the frame asked to be told of pending input changes, and what it was last told.
+  let pendingInputSubscribed = false;
+  let pendingInputSent = "";
 
   function respond(message: SpaceResponseMessage): void {
     if (closed) {
       return;
     }
-    const size = serializedByteLength(message);
-    if (message.ok && (size === undefined || size > SPACE_LIMITS.maxMessageBytes)) {
+    if (message.ok && !fitsMessageBudget(message)) {
       respond({
         v: SPACE_PROTOCOL_VERSION,
         kind: "response",
@@ -664,6 +761,14 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
 
   async function run(message: SpaceRequestMessage, controller: AbortController): Promise<void> {
     const timer = setTimeout(() => controller.abort(), message.deadlineMs);
+    let mutated = false;
+    let keptRead: Pick<SpaceCachedRead, "method" | "params"> | null = null;
+    let keptToken = "";
+    // A kept watch read that ends without storing leaves no page behind, whatever the cause: a
+    // failure or a cancel by the frame. Closing the bridge keeps the page for the next frame.
+    const forgetKeptRead = () => {
+      if (keptRead && !closed) watchCache?.cache.drop(watchCache.context, keptRead, keptToken);
+    };
     // Whether this call still owns its ID: cancelling it frees the ID for a new call.
     const stillCurrent = () => inFlight.get(message.id) === controller;
     try {
@@ -730,6 +835,50 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         }
         return;
       }
+      if (message.method === "sessions.v1.pendingInput") {
+        const { subscribe } = toPendingInputRequest(message.params);
+        if (!pendingInput) {
+          throw new BridgeError("UNSUPPORTED", "This host cannot say which sessions need input.");
+        }
+        const items = await pendingInput.read(controller.signal);
+        if (items === null) {
+          throw new BridgeError(
+            "PERMISSION_DENIED",
+            "The viewer did not allow this space to see their sessions.",
+          );
+        }
+        if (stillCurrent()) {
+          if (subscribe) {
+            pendingInputSubscribed = true;
+            pendingInputSent = JSON.stringify(items);
+          }
+          respond({
+            v: SPACE_PROTOCOL_VERSION,
+            kind: "response",
+            id: message.id,
+            ok: true,
+            result: { items },
+          });
+        }
+        return;
+      }
+      if (message.method === "sessions.v1.showPendingInput") {
+        const request = toPendingInputShowRequest(message.params);
+        if (!pendingInput) {
+          throw new BridgeError("UNSUPPORTED", "This host cannot show a session's input.");
+        }
+        const shown = await pendingInput.show(request, controller.signal);
+        if (stillCurrent()) {
+          respond({
+            v: SPACE_PROTOCOL_VERSION,
+            kind: "response",
+            id: message.id,
+            ok: true,
+            result: { token: shown.token },
+          });
+        }
+        return;
+      }
       if (message.method === "sessions.v1.list" && listSessions) {
         const page = await listSessions(toSessionListRequest(message.params), controller.signal);
         if (page === null) {
@@ -753,18 +902,44 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       if (controller.signal.aborted) {
         throw new BridgeError("CANCELLED", "The call was cancelled.");
       }
+      // Only a watch's first page is kept; any write may change what the kept pages hold.
+      const keeping = watchCache && isKeptWatchRead(message, rpcParams) ? watchCache : null;
+      mutated = watchCache !== undefined && SPACE_MUTATING_METHODS.has(message.method);
+      if (mutated) watchCache?.cache.invalidateSpace(watchCache.context);
+      const token = keeping ? keeping.cache.begin(keeping.context) : "";
+      keptToken = token;
+      keptRead = keeping ? { method: "data.v1.list", params: keptParams(rpcParams) } : null;
       const result = await callRpc(message.method, rpcParams, controller.signal);
       if (!stillCurrent()) {
+        forgetKeptRead();
         return;
+      }
+      const sdkResult = toSdkResult(message.method, result);
+      if (keeping && keptRead) {
+        const page = sdkResult as SpaceCachedRead["result"];
+        // Keep it only when the frame will receive it: an oversized page is refused below.
+        const response: SpaceResponseMessage = {
+          v: SPACE_PROTOCOL_VERSION,
+          kind: "response",
+          id: message.id,
+          ok: true,
+          result: sdkResult,
+        };
+        if (fitsMessageBudget(response)) {
+          keeping.cache.store(keeping.context, { ...keptRead, result: page }, token);
+        } else {
+          forgetKeptRead();
+        }
       }
       respond({
         v: SPACE_PROTOCOL_VERSION,
         kind: "response",
         id: message.id,
         ok: true,
-        result: toSdkResult(message.method, result),
+        result: sdkResult,
       });
     } catch (error) {
+      forgetKeptRead();
       if (!stillCurrent()) {
         return;
       }
@@ -782,6 +957,8 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
       }
     } finally {
       clearTimeout(timer);
+      // A write may have been applied even when it failed or timed out.
+      if (mutated) watchCache?.cache.invalidateSpace(watchCache.context);
       // A cancelled call's ID can be reused by a new one: leave that one's entry alone.
       if (stillCurrent()) inFlight.delete(message.id);
     }
@@ -857,6 +1034,28 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         kind: "event",
         event: "agent.starting",
         starting,
+      });
+    },
+    setPendingInput: (items) => {
+      if (closed || !pendingInputSubscribed) return;
+      const key = JSON.stringify(items);
+      if (key === pendingInputSent) return;
+      pendingInputSent = key;
+      port.postMessage({
+        v: SPACE_PROTOCOL_VERSION,
+        kind: "event",
+        event: "sessions.pendingInput",
+        items,
+      });
+    },
+    pendingInputClosed: (token, answered) => {
+      if (closed) return;
+      port.postMessage({
+        v: SPACE_PROTOCOL_VERSION,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token,
+        answered,
       });
     },
   };

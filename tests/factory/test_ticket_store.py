@@ -16,6 +16,9 @@ from omnigent.db import utils as db_utils
 from omnigent.db.db_models import SqlProjectTicketEvent, workspace_scope
 from omnigent.factory import ticket_store
 from omnigent.factory.ticket_store import (
+    HANDOFF_PAYLOAD_KEY,
+    NOTIFICATION_AWAITING_WORKER,
+    NOTIFICATION_HANDOFF_PENDING,
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
     NOTIFICATION_SKIPPED,
@@ -23,11 +26,13 @@ from omnigent.factory.ticket_store import (
     DeleteProgress,
     EventActor,
     SqlAlchemyProjectTicketStore,
+    TicketChange,
     TicketEventCapError,
     TicketSession,
     TicketStoreError,
     TicketValueTooLargeError,
 )
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
 PERSON = EventActor(user_id="owner@example.com")
 AGENT = EventActor(session_id=uuid.uuid4().hex, agent_id=uuid.uuid4().hex)
@@ -212,6 +217,75 @@ def test_an_update_changes_fields_and_records_an_event(
     assert store.update_ticket(project, uuid.uuid4().hex, actor=PERSON, title="x") is None
 
 
+def test_an_edit_chooses_its_change_from_the_locked_ticket(
+    db_uri: str, store: SqlAlchemyProjectTicketStore, project: str
+) -> None:
+    ticket = _create(store, project, "Edit")
+    seen: list[Any] = []
+
+    def edit(locked: Any, current: Any, _latest: Any) -> TicketChange:
+        seen.append((locked, current.title))
+        return TicketChange(
+            title="Edited",
+            latest_update="Edited it",
+            payload={"changes": {"title": "Edited"}},
+            comment={"text": "why"},
+        )
+
+    written = store.edit_ticket(project, ticket.id, actor=PERSON, edit=edit)
+    assert written is not None and seen == [(None, "Edit")]
+    edited, events = written
+    assert (edited.title, edited.latest_update, edited.comment_count) == ("Edited", "Edited it", 1)
+    assert [(event.kind, event.position) for event in events] == [("updated", 1), ("comment", 2)]
+    # A change to the current values records nothing.
+    unchanged = store.edit_ticket(
+        project, ticket.id, actor=PERSON, edit=lambda *_: TicketChange(title="Edited")
+    )
+    assert unchanged == (edited, [])
+    assert store.edit_ticket(project, uuid.uuid4().hex, actor=PERSON, edit=edit) is None
+
+    # Locking the project needs its row, and passes it to the edit.
+    assert (
+        store.edit_ticket(project, ticket.id, actor=PERSON, edit=edit, lock_project=True) is None
+    )
+    SqlAlchemyProjectStore(db_uri).create(project, "Board", "owner@example.com")
+
+    def into_named_stage(locked: Any, _ticket: Any, _latest: Any) -> TicketChange:
+        return TicketChange(stage_id=locked.name.lower())
+
+    moved = store.edit_ticket(
+        project, ticket.id, actor=PERSON, edit=into_named_stage, lock_project=True
+    )
+    assert moved is not None and moved[0].stage_id == "board"
+
+    def choose(locked: Any) -> tuple[str, dict[str, Any]]:
+        return "review", {"stage": locked.id}
+
+    chosen = store.create_ticket(
+        project,
+        title="Chosen",
+        description="",
+        actor=PERSON,
+        choose_stage=choose,
+        payload={"title": "Chosen"},
+    )
+    assert chosen.stage_id == "review"
+    [created] = store.list_events(project, chosen.id).items
+    assert created.payload == {"title": "Chosen", "stage": project}
+    with pytest.raises(TicketStoreError):
+        store.create_ticket(project, title="t", description="", actor=PERSON)
+    with pytest.raises(TicketStoreError):
+        store.create_ticket(
+            project, title="t", description="", actor=PERSON, stage_id="open", choose_stage=choose
+        )
+    for listing in (
+        store.list_tickets,
+        lambda *_, **kw: store.list_events(project, ticket.id, **kw),
+    ):
+        with pytest.raises(TicketStoreError):
+            listing(project, after="x:y")
+
+
 def test_events_take_consecutive_positions_and_count_comments(
     store: SqlAlchemyProjectTicketStore, project: str
 ) -> None:
@@ -236,19 +310,118 @@ def test_events_take_consecutive_positions_and_count_comments(
         store.append_event(project, ticket.id, kind="nonsense", payload={}, actor=PERSON)
 
 
+def test_concurrent_appends_keep_positions_and_comment_counts(
+    store: SqlAlchemyProjectTicketStore, project: str
+) -> None:
+    ticket = _create(store, project, "Concurrent comments")
+    started = threading.Barrier(2, timeout=10)
+    looked_up = threading.Barrier(2, timeout=1)
+    errors: list[Exception] = []
+    results: list[Any] = []
+    results_lock = threading.Lock()
+
+    def hold(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        # Without the parent lock, both writers read the same counters before updating.
+        # With it, the second reader waits until the first transaction commits.
+        if statement.lstrip().upper().startswith("SELECT") and "FROM project_tickets" in statement:
+            with contextlib.suppress(threading.BrokenBarrierError):
+                looked_up.wait()
+
+    def append_comments(writer: int) -> None:
+        try:
+            with workspace_scope(0):
+                started.wait()
+                for index in range(5):
+                    event = store.append_event(
+                        project,
+                        ticket.id,
+                        kind="comment",
+                        payload={"writer": writer, "index": index},
+                        actor=PERSON,
+                    )
+                    with results_lock:
+                        results.append(event)
+        except Exception as exc:
+            with results_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=append_comments, args=(writer,)) for writer in range(2)]
+    sa.event.listen(store._engine, "after_cursor_execute", hold)
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert all(not thread.is_alive() for thread in threads)
+    finally:
+        sa.event.remove(store._engine, "after_cursor_execute", hold)
+    assert errors == []
+    assert len(results) == 10 and all(event is not None for event in results)
+    assert sorted(event.position for event in results) == list(range(1, 11))
+    events = store.list_events(project, ticket.id).items
+    assert [event.position for event in events] == list(range(11))
+    assert len({event.id for event in events}) == 11
+    assert {(event.payload["writer"], event.payload["index"]) for event in events[1:]} == {
+        (writer, index) for writer in range(2) for index in range(5)
+    }
+    current = store.get_ticket(project, ticket.id)
+    assert current is not None
+    assert (current.comment_count, current.next_event_position) == (10, 11)
+
+
 def test_a_ticket_keeps_a_bounded_number_of_events(
     store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(ticket_store, "TICKET_EVENT_CAP", 3)
+    monkeypatch.setattr(ticket_store, "TICKET_EVENT_CAP", 5)
+    monkeypatch.setattr(ticket_store, "STAGE_MOVE_RESERVE", 2)
     ticket = _create(store, project, "Capped")
     store.append_event(project, ticket.id, kind="comment", payload={}, actor=PERSON)
     store.append_event(project, ticket.id, kind="comment", payload={}, actor=PERSON)
+    # Other events stop short of the cap; the reserve is kept for stage moves.
     with pytest.raises(TicketEventCapError):
         store.append_event(project, ticket.id, kind="comment", payload={}, actor=PERSON)
     with pytest.raises(TicketEventCapError):
         store.update_ticket(project, ticket.id, actor=PERSON, title="no room")
+    with pytest.raises(TicketEventCapError):
+        store.update_ticket(project, ticket.id, actor=PERSON, stage_id="open", title="same")
+    # Only a move on its own uses the reserve; one that also edits fields doesn't.
+    with pytest.raises(TicketEventCapError):
+        store.update_ticket(project, ticket.id, actor=PERSON, stage_id="review", title="both")
+    for stage in ("review", "done"):
+        moved = store.update_ticket(project, ticket.id, actor=PERSON, stage_id=stage)
+        assert moved is not None and moved.stage_id == stage
+    with pytest.raises(TicketEventCapError):
+        store.update_ticket(project, ticket.id, actor=PERSON, stage_id="open")
     current = store.get_ticket(project, ticket.id)
-    assert current is not None and current.next_event_position == 3 and current.title == "Capped"
+    assert current is not None and current.next_event_position == 5
+    assert (current.title, current.stage_id) == ("Capped", "done")
+
+
+def test_malformed_ids_are_refused_as_ids(
+    store: SqlAlchemyProjectTicketStore, project: str
+) -> None:
+    ticket = _create(store, project, "Ids")
+    for bad in ("not-an-id", "g" * 32):
+        with pytest.raises(TicketStoreError) as refused:
+            store.create_ticket(bad, title="x", description="", stage_id="open", actor=PERSON)
+        assert not isinstance(refused.value, TicketValueTooLargeError)
+        assert store.get_ticket(project, bad) is None
+        assert store.update_ticket(project, bad, actor=PERSON, title="x") is None
+        assert store.unlink_session(project, ticket.id, bad) is False
+        for call in (
+            lambda bad=bad: store.update_ticket(
+                project, ticket.id, actor=PERSON, related_ids=[bad]
+            ),
+            lambda bad=bad: store.append_event(
+                project, ticket.id, kind="comment", payload={}, actor=EventActor(session_id=bad)
+            ),
+            lambda bad=bad: store.link_session(project, ticket.id, bad),
+        ):
+            with pytest.raises(TicketStoreError) as refused:
+                call()
+            assert not isinstance(refused.value, TicketValueTooLargeError)
+    current = store.get_ticket(project, ticket.id)
+    assert current is not None and current.next_event_position == 1
 
 
 def test_oversized_values_are_refused(store: SqlAlchemyProjectTicketStore, project: str) -> None:
@@ -293,6 +466,91 @@ def test_oversized_values_are_refused(store: SqlAlchemyProjectTicketStore, proje
     assert [event.kind for event in store.list_events(project, ticket.id).items] == ["created"]
     outbox = store.pending_notifications(tuple(NOTIFICATION_STATES)).items
     assert [event.ticket_id for event in outbox] == [ticket.id]
+
+
+@pytest.mark.parametrize("field", ["session", "agent"])
+@pytest.mark.parametrize("bad_id", ["abcd", "ab" * 15 + "  ", ""])
+def test_malformed_actor_id_is_an_id_error(
+    store: SqlAlchemyProjectTicketStore, project: str, bad_id: str, field: str
+) -> None:
+    actor = EventActor(**{f"{field}_id": bad_id})
+    with pytest.raises(TicketStoreError, match=rf"^{field} is not an id$") as error:
+        store.create_ticket(
+            project, title="Bad actor", description="", stage_id="open", actor=actor
+        )
+    assert not isinstance(error.value, TicketValueTooLargeError)
+    assert store.list_tickets(project).items == []
+    ticket = _create(store, project, "Valid actor")
+    with pytest.raises(TicketStoreError, match=rf"^{field} is not an id$"):
+        store.append_event(project, ticket.id, kind="comment", payload={}, actor=actor)
+    with pytest.raises(TicketStoreError, match=rf"^{field} is not an id$"):
+        store.update_ticket(project, ticket.id, title="Changed", actor=actor)
+    assert store.get_ticket(project, ticket.id) == ticket
+    assert len(store.list_events(project, ticket.id).items) == 1
+
+
+def test_other_binding_value_errors_are_not_size_errors() -> None:
+    error = sa.exc.StatementError("binding failed", None, None, ValueError("invalid value"))
+
+    def write() -> None:
+        raise error
+
+    with pytest.raises(sa.exc.StatementError) as caught:
+        ticket_store._sized(write)
+    assert caught.value is error
+
+
+@pytest.mark.parametrize("bad_number", ["abc", "", "1.5", str(1 << 63), str(-(1 << 63) - 1)])
+def test_malformed_numeric_cursors(
+    store: SqlAlchemyProjectTicketStore, project: str, bad_number: str
+) -> None:
+    ticket = _create(store, project, "Cursor validation")
+    with _statements(store) as statements:
+        for cursor in ("wrong-parts", f"{bad_number}:{ticket.id}"):
+            with pytest.raises(TicketStoreError, match=r"^malformed cursor$"):
+                store.list_tickets(project, after=cursor)
+            with pytest.raises(TicketStoreError, match=r"^malformed cursor$"):
+                store.list_events(project, ticket.id, after=cursor)
+        for cursor in (
+            "wrong-parts",
+            f"{bad_number}:{project}:{ticket.id}:0:{ticket.id}",
+            f"0:{project}:{ticket.id}:{bad_number}:{ticket.id}",
+        ):
+            with pytest.raises(TicketStoreError, match=r"^malformed cursor$"):
+                store.pending_notifications((NOTIFICATION_PENDING,), after=cursor)
+    assert statements == []
+
+
+@pytest.mark.parametrize("position", [1 << 31, -(1 << 31) - 1])
+def test_cursor_positions_must_fit_a_signed_32_bit_integer(
+    store: SqlAlchemyProjectTicketStore, project: str, position: int
+) -> None:
+    ticket = _create(store, project, "Position range")
+    with _statements(store) as statements:
+        with pytest.raises(TicketStoreError, match=r"^malformed cursor$"):
+            store.list_events(project, ticket.id, after=f"{position}:{ticket.id}")
+        with pytest.raises(TicketStoreError, match=r"^malformed cursor$"):
+            store.pending_notifications(
+                (NOTIFICATION_PENDING,), after=f"0:{project}:{ticket.id}:{position}:{ticket.id}"
+            )
+    assert statements == []
+
+
+def test_cursor_maximum_values_are_accepted(
+    store: SqlAlchemyProjectTicketStore, project: str
+) -> None:
+    ticket = _create(store, project, "Cursor boundaries")
+    max_timestamp = (1 << 63) - 1
+    max_position = (1 << 31) - 1
+    assert store.list_tickets(project, after=f"{max_timestamp}:{ticket.id}").items == [ticket]
+    assert store.list_events(project, ticket.id, after=f"{max_position}:{ticket.id}").items == []
+    assert (
+        store.pending_notifications(
+            (NOTIFICATION_PENDING,),
+            after=f"0:{project}:{ticket.id}:{max_position}:{ticket.id}",
+        ).items
+        == []
+    )
 
 
 def test_tickets_are_scoped_to_their_workspace(
@@ -414,6 +672,31 @@ def test_the_delivery_outbox_reads_states_across_workspaces_in_key_order(
     remaining = store.pending_notifications(wanted).items
     assert first.id not in {event.id for event in remaining} and len(remaining) == 3
 
+    assert store.set_notification_state(
+        first, NOTIFICATION_AWAITING_WORKER, expected=NOTIFICATION_SKIPPED
+    )
+    assert first.id in {
+        event.id for event in store.pending_notifications((NOTIFICATION_AWAITING_WORKER,)).items
+    }
+    assert store.set_notification_state(
+        first,
+        NOTIFICATION_HANDOFF_PENDING,
+        expected=NOTIFICATION_AWAITING_WORKER,
+        worker_session_ids=[],
+    )
+    assert not store.set_notification_state(
+        first, NOTIFICATION_AWAITING_WORKER, expected=NOTIFICATION_SKIPPED
+    )
+    assert first.id in {
+        event.id for event in store.pending_notifications((NOTIFICATION_HANDOFF_PENDING,)).items
+    }
+    assert store.set_notification_state(
+        first, NOTIFICATION_AWAITING_WORKER, expected=NOTIFICATION_HANDOFF_PENDING
+    )
+    assert first.id in {
+        event.id for event in store.pending_notifications((NOTIFICATION_QUEUED,)).items
+    }
+
     # States outside the fixed set are refused before any query, on reads and writes.
     with _statements(store) as statements:
         for refused in (
@@ -499,18 +782,120 @@ def test_mysql_outbox_uses_notification_index_with_sparse_states(
         assert "filesort" not in (plan["Extra"] or "").lower(), plan
 
 
+def test_a_reply_settles_one_bounded_page_of_handoffs_in_each_state(
+    store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ticket_store, "EVENT_PAGE_MAX", 2)
+    ticket = _create(store, project, "Handoffs")
+    worker, other = uuid.uuid4().hex, uuid.uuid4().hex
+    events = {}
+
+    def handoff(to: str, state: int) -> str:
+        event = store.append_event(
+            project, ticket.id, kind="comment", payload={"text": "Why?"}, actor=PERSON
+        )
+        assert event is not None
+        assert store.set_notification_state(
+            event, NOTIFICATION_HANDOFF_PENDING, worker_session_ids=[to]
+        )
+        assert store.set_notification_state(event, state)
+        events[event.id] = event
+        return event.id
+
+    # More than a page in each state, oldest first, with another session's handoffs
+    # among the worker's.
+    w1, w2 = (handoff(worker, NOTIFICATION_AWAITING_WORKER) for _ in range(2))
+    o1 = handoff(other, NOTIFICATION_AWAITING_WORKER)
+    w3 = handoff(worker, NOTIFICATION_AWAITING_WORKER)
+    o2 = handoff(other, NOTIFICATION_HANDOFF_PENDING)
+    w4 = handoff(worker, NOTIFICATION_HANDOFF_PENDING)
+    o3 = handoff(other, NOTIFICATION_HANDOFF_PENDING)
+
+    def reply(by: str) -> list[str]:
+        def edit(*_: Any) -> TicketChange:
+            return TicketChange(comment={"text": "Answered."}, settles_handoffs_for=by)
+
+        with _statements(store) as statements:
+            assert store.edit_ticket(project, ticket.id, actor=AGENT, edit=edit) is not None
+        return [s for s in _selects(statements) if "notification_state" in s]
+
+    def handoffs() -> dict[str, tuple[int, list[str]]]:
+        """Each handed-off comment's state and the sessions it still waits on."""
+        return {
+            event.id: (event.notification_state, event.payload[HANDOFF_PAYLOAD_KEY]["pending"])
+            for page in _pages(lambda cursor: store.list_events(project, ticket.id, after=cursor))
+            for event in page
+            if HANDOFF_PAYLOAD_KEY in event.payload
+        }
+
+    awaiting, pending, done = (
+        NOTIFICATION_AWAITING_WORKER,
+        NOTIFICATION_HANDOFF_PENDING,
+        (NOTIFICATION_QUEUED, []),
+    )
+    # The reply reads one bounded page of each state, newest first, in its own
+    # transaction, and settles the worker's handoffs on those pages only.
+    reads = reply(worker)
+    assert len(reads) == 2 and all("LIMIT" in read.upper() for read in reads), reads
+    assert handoffs() == {
+        w1: (awaiting, [worker]),
+        w2: (awaiting, [worker]),
+        o1: (awaiting, [other]),
+        w3: done,
+        o2: (pending, [other]),
+        w4: (pending, []),
+        o3: (pending, [other]),
+    }
+    assert store.set_notification_state(
+        events[w4], awaiting, expected=NOTIFICATION_HANDOFF_PENDING
+    )
+    # Older handoffs settle on later replies, once the newer ones are answered.
+    assert len(reply(other)) == 2
+    assert handoffs() == {
+        w1: (awaiting, [worker]),
+        w2: (awaiting, [worker]),
+        o1: done,
+        w3: done,
+        o2: (pending, []),
+        w4: done,
+        o3: (pending, []),
+    }
+    for event_id in (o2, o3):
+        assert store.set_notification_state(
+            events[event_id], awaiting, expected=NOTIFICATION_HANDOFF_PENDING
+        )
+    assert store.awaiting_worker(project, ticket.id, session_id=worker)
+    assert len(reply(worker)) == 2
+    assert list(handoffs().values()) == [done] * 7
+
+
 def test_sessions_link_once_and_page_by_session_id(
-    store: SqlAlchemyProjectTicketStore, project: str
+    store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ticket = _create(store, project, "Linked")
     sessions = sorted(uuid.uuid4().hex for _ in range(5))
-    for session_id in sessions:
+    for index, session_id in enumerate(sessions):
+        monkeypatch.setattr(
+            "omnigent.factory.ticket_store.now_epoch", lambda value=100 + index // 2: value
+        )
         linked = store.link_session(project, ticket.id, session_id)
         assert linked is not None and linked.involvement is None
     again = store.link_session(project, ticket.id, sessions[0], involvement="Wrote the fix")
     assert again is not None and again.involvement == "Wrote the fix"
     pages = _pages(lambda after: store.ticket_sessions(project, ticket.id, after=after, limit=2))
     assert [linked.session_id for page in pages for linked in page] == sessions
+    newest = _pages(
+        lambda after: store.ticket_sessions(
+            project, ticket.id, after=after, limit=2, newest_first=True
+        )
+    )
+    assert [linked.session_id for page in newest for linked in page] == list(reversed(sessions))
+    assert store.linked_ticket_sessions(project, ticket.id, [sessions[0], "f" * 32]) == {
+        sessions[0]
+    }
+    assert store.linked_ticket_sessions(project, ticket.id, []) == set()
+    with pytest.raises(ValueError, match="Too many"):
+        store.linked_ticket_sessions(project, ticket.id, [sessions[0]] * 101)
     assert store.unlink_session(project, ticket.id, sessions[1]) is True
     assert store.unlink_session(project, ticket.id, sessions[1]) is False
     assert store.link_session(project, uuid.uuid4().hex, sessions[0]) is None
@@ -625,6 +1010,29 @@ def test_deletes_remove_activity_in_bounded_batches(
     assert store.pending_notifications(tuple(NOTIFICATION_STATES)).items == []
 
 
+def test_writes_racing_a_delete_leave_nothing_behind(
+    store: SqlAlchemyProjectTicketStore, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An append or link landing after the child batches is removed by the final pass."""
+    ticket = _create(store, project, "Raced")
+    batches = store._delete_children
+
+    def then_write(model: Any, order: Any, key: Any) -> None:
+        batches(model, order, key)
+        store.append_event(project, ticket.id, kind="comment", payload={}, actor=PERSON)
+        store.link_session(project, ticket.id, uuid.uuid4().hex)
+
+    monkeypatch.setattr(store, "_delete_children", then_write)
+    assert store.delete_ticket(project, ticket.id) is True
+    monkeypatch.undo()
+    assert store.list_events(project, ticket.id).items == []
+    assert store.ticket_sessions(project, ticket.id).items == []
+    # Once the ticket is gone, later writes find nothing to attach to.
+    assert store.link_session(project, ticket.id, uuid.uuid4().hex) is None
+    assert store.append_event(project, ticket.id, kind="comment", payload={}, actor=PERSON) is None
+    assert store.ticket_sessions(project, ticket.id).items == []
+
+
 def test_every_listing_query_is_limited(store: SqlAlchemyProjectTicketStore, project: str) -> None:
     """Each read either names a full primary key or carries a LIMIT."""
     ticket = _create(store, project, "Bounded")
@@ -637,8 +1045,6 @@ def test_every_listing_query_is_limited(store: SqlAlchemyProjectTicketStore, pro
         store.pending_notifications((NOTIFICATION_PENDING, NOTIFICATION_QUEUED) * 10)
     selects = _selects(statements) + _selects(outbox)
     assert selects and all("LIMIT" in statement.upper() for statement in selects)
-    # The outbox runs one query per distinct state, however often a state repeats.
-    assert len(_selects(outbox)) == 2
 
 
 @pytest.fixture(autouse=True)

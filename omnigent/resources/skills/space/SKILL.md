@@ -203,6 +203,8 @@ And:
   added item appears as "Adding…" at once), then update the page from the
   returned record. Show failures next to the item with a retry.
 - Pick up other people's changes with `collection.watch`, not tight polling.
+- A snapshot with `cached: true` is the page read on an earlier load, shown at once while
+  a fresh read runs. Never create records because something is missing from it.
 - For an action, follow it with `client.agent.watch`. Keep a spinner only while
   its status is `pending`, `queued`, `running` or `needs_input`. `done`,
   `failed`, `cancelled`, `finished_unreported` and `interrupted` mean it ended,
@@ -259,11 +261,12 @@ interface Collection {
     Promise<Doc>; // the whole value, not a merge
   delete(id: string, options: { ifVersion: string; idempotencyKey?: string }):
     Promise<{ id: string; version: string; deleted: true }>;
-  // Polls the first page; calls listener with each snapshot, starting with "loading".
+  // Polls the first page; calls listener with each snapshot, starting with "loading" or,
+  // when an earlier load read this page, a "live" one with cached: true.
   watch(listener: (snapshot: {
     status: "loading" | "live" | "reconnecting" | "stale";
     items: Doc[]; nextCursor: string | null; updatedAt: string | null;
-    error: OmnigentError | null;
+    error: OmnigentError | null; cached?: boolean;
   }) => void, options?: { intervalMs?: number /* ≥ 1000 */; limit?: number }):
     { dispose(): void };
 }
@@ -315,6 +318,25 @@ interface Sessions {
              needsInput: boolean; backgroundWork: boolean }[];
     nextCursor: string | null; // pass as `after` for the next page
   }>;
+  // Sessions waiting for the viewer's answer (a question or a permission approval), the ones the
+  // Inbox lists. Only which session and what kind: never the question, its options or the answer.
+  pendingInput(): Promise<{ items: PendingInput[] }>;
+  // Calls `listener` now and on every change, including answers given in the session or the
+  // Inbox. `onError` hears a failed start, such as PERMISSION_DENIED; nothing retries it, so
+  // subscribe again to try again. Returns an unsubscribe.
+  onPendingInputChange(listener: (items: PendingInput[]) => void,
+                       onError?: (error: OmnigentError) => void): () => void;
+  // After a click in the space: Omnigent opens the session's own answer UI beside `anchor`, draws
+  // it and takes the answer itself; the space cannot answer. Resolves when it closes.
+  showPendingInput(sessionId: string, options: { anchor: Element }):
+    Promise<{ answered: boolean }>; // true once the session no longer waits
+}
+
+interface PendingInput {
+  sessionId: string;
+  kind: "question" | "permission" | "other";
+  count: number; // prompts waiting
+  since: number; // when the session last changed, the clock of `list`'s updatedAt
 }
 
 interface Navigation {

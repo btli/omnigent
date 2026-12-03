@@ -50,6 +50,7 @@ import {
   renderTriggerPrompt,
   splitTriggerPrompt,
   stripTriggerHeader,
+  TRIGGER_SOURCES,
   triggerPromptSource,
   updateTriggerWorkerSettings,
   type TriggerSource,
@@ -3932,6 +3933,7 @@ describe("automation trigger type", () => {
     ["GitHub", "github", "acme/app"],
     ["Linear", "linear", "ENG"],
     ["PagerDuty", "pagerduty", "Checkout API"],
+    ["Google Calendar", "google_calendar", "team@example.com"],
   ])(
     "defaults to Schedule and creates a %s trigger from the selector",
     async (label, source, scope) => {
@@ -4155,7 +4157,7 @@ describe("automation trigger type", () => {
       );
       fireEvent.keyDown(screen.getByLabelText("Trigger type"), { key: "Enter" });
       await screen.findByRole("listbox");
-      for (const label of ["Jira", "Slack", "GitHub", "Linear", "PagerDuty"]) {
+      for (const label of ["Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar"]) {
         expect(screen.getByRole("option", { name: label })).toHaveAttribute(
           "aria-disabled",
           "true",
@@ -4174,7 +4176,7 @@ describe("automation trigger type", () => {
     expect(trigger.querySelector("svg.lucide-clock")).not.toBeNull();
     fireEvent.keyDown(trigger, { key: "Enter" });
     await screen.findByRole("listbox");
-    for (const option of ["schedule", "jira", "slack", "github", "linear", "pagerduty"]) {
+    for (const option of ["schedule", ...TRIGGER_SOURCES]) {
       expect(screen.getByTestId(`task-trigger-type-${option}`).querySelector("svg")).not.toBeNull();
     }
     fireEvent.click(screen.getByRole("option", { name: "PagerDuty" }));
@@ -4214,7 +4216,7 @@ describe("automation trigger type", () => {
       fireEvent.keyDown(screen.getByLabelText("Trigger type"), { key: "Enter" });
       await screen.findByRole("listbox");
       expect(screen.queryByRole("option", { name: "Schedule" })).not.toBeInTheDocument();
-      for (const label of ["Jira", "Slack", "GitHub", "Linear", "PagerDuty"]) {
+      for (const label of ["Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar"]) {
         expect(screen.getByRole("option", { name: label })).toBeInTheDocument();
       }
     });
@@ -5279,6 +5281,51 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     );
   });
 
+  it("builds a Google Calendar trigger on the primary calendar, with link-back off", async () => {
+    renderTrigger("google_calendar");
+    expect(screen.getByTestId("task-name-input")).toHaveValue("Google Calendar events");
+    // The calendar is part of the event, so it has no operator and conditions open with "where".
+    expect(screen.getByTestId("task-trigger-builder")).toHaveTextContent(
+      "Invite receivedon calendar",
+    );
+    expect(screen.queryByTestId("task-trigger-scope-operator")).not.toBeInTheDocument();
+    // Most owners watch their own calendar, and a description is shared with guests.
+    expect(screen.getByTestId("task-trigger-scope")).toHaveValue("primary");
+    expect(screen.getByTestId("task-trigger-link-back")).not.toBeChecked();
+    expectWarningMessage(
+      "task-trigger-untrusted-note",
+      "Anyone who can invite you to an event on this calendar may direct the agent",
+    );
+    expectWarningMessage(
+      "task-trigger-tools-note",
+      "This only works if the agent has a Google Calendar MCP server where this task runs.",
+    );
+    fireEvent.click(screen.getByTestId("task-trigger-add-condition"));
+    fireEvent.click(screen.getByTestId("task-trigger-add-condition"));
+    expect(screen.getByTestId("task-trigger-condition-0")).toHaveTextContent(/^whereTitlecontains/);
+    expect(screen.getByTestId("task-trigger-condition-1")).toHaveTextContent(/^andTitlecontains/);
+    fireEvent.click(screen.getByTestId("task-trigger-condition-1-remove"));
+    pick("task-trigger-condition-0-field", "task-trigger-condition-0-field-external");
+    expect(screen.queryByTestId("task-trigger-condition-0-value")).not.toBeInTheDocument();
+    // Switching to the other event keeps the calendar and the condition.
+    pick("task-trigger-event", "task-trigger-event-ended");
+    expectWarningMessage(
+      "task-trigger-untrusted-note",
+      "Anyone who can add an event to this calendar may direct the agent",
+    );
+    fireEvent.click(screen.getByTestId("task-trigger-link-back"));
+    type("task-trigger-instructions", "Draft a follow-up email.");
+
+    const prompt = await submittedPrompt();
+    expect(mutateAsync.mock.calls[0][0].templateId).toBe("google_calendar");
+    expect(prompt).toContain(
+      "Watch: Google Calendar meetings on your primary calendar that have an attendee outside your email domain, once each one ends",
+    );
+    expect(prompt).toContain(
+      'add a line "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" to the end of its event\'s description',
+    );
+  });
+
   it("matches PagerDuty services by name with contains, which other sources don't offer", async () => {
     function scopeOperatorOptions() {
       const scopeOperator = screen.getByTestId("task-trigger-scope-operator");
@@ -5546,6 +5593,24 @@ describe("CreateScheduledTaskDialog trigger template", () => {
       instructions: "Fix it.",
     });
     expect(mutateAsync.mock.calls[0][0].templateId).toBe("github");
+  });
+
+  it.each([
+    [true, 0],
+    [false, undefined],
+  ])("creates a trigger with no retries (server has retries=%s)", async (supported, sent) => {
+    renderTrigger("github", {
+      scheduled_task_retries: supported,
+      scheduled_task_overlap_modes: ["allow", "skip"],
+    });
+    // A trigger has no Retries row, since it polls again within minutes.
+    expect(screen.queryByTestId("task-retries-trigger")).toBeNull();
+    // Nor an overlap control: it has its own check of a busy polling session.
+    expect(screen.queryByTestId("task-overlap-trigger")).toBeNull();
+    type("task-trigger-scope", "acme/app");
+    type("task-trigger-instructions", "Fix it.");
+    await submittedPrompt();
+    expect(mutateAsync.mock.calls[0][0].maxRetries).toBe(sent);
   });
 });
 
@@ -8607,5 +8672,131 @@ describe("CreateScheduledTaskDialog MCP services", () => {
     view.rerender(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />);
     expect(await screen.findByTestId("task-mcp-services-trigger")).toBeInTheDocument();
     expect(screen.queryByTestId("task-mcp-services-menu")).not.toBeInTheDocument();
+  });
+});
+
+describe("CreateScheduledTaskDialog retries", () => {
+  it.each([false, true])("offers retries only on a server that has them=%s", async (supported) => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ maxRetries: 2 })}
+      />,
+      { info: { scheduled_task_retries: supported } },
+    );
+    expect(screen.queryByTestId("task-retries-trigger") !== null).toBe(supported);
+
+    // An unrelated edit leaves the saved retries alone, shown or not.
+    fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "Renamed" } });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    const input = updateMutateAsync.mock.calls[0][0].input;
+    expect(input).toMatchObject({ name: "Renamed" });
+    expect(input).not.toHaveProperty("maxRetries");
+  });
+
+  it.each([
+    ["its starting count, 2", null, 2],
+    ["0 once they are turned off", 0, 0],
+    ["the count picked", 4, 4],
+  ] as const)("creates an automation with %s", async (_, picked, sent) => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { scheduled_task_retries: true },
+    });
+    closeTopLevelPopovers();
+    const trigger = screen.getByTestId("task-retries-trigger");
+    expect(trigger).toHaveTextContent("2 retries");
+    if (picked !== null) {
+      fireEvent.keyDown(trigger, { key: "Enter" });
+      fireEvent.click(screen.getByTestId(`task-retries-count-${picked}`));
+    }
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    // Stated even when it is 0 or untouched, so the server doesn't pick its own default.
+    expect(mutateAsync.mock.calls[0][0].maxRetries).toBe(sent);
+  });
+
+  it("leaves retries out of a create on a server without them, which would refuse the field", async () => {
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, {
+      info: { scheduled_task_retries: false },
+    });
+    fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
+      target: { value: "Review new issues" },
+    });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0]).not.toHaveProperty("maxRetries");
+  });
+
+  it("saves the retry count picked on an edit", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ maxRetries: 0 })}
+      />,
+      { info: { scheduled_task_retries: true } },
+    );
+    closeTopLevelPopovers();
+    const trigger = screen.getByTestId("task-retries-trigger");
+    expect(trigger).toHaveTextContent("Off");
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    fireEvent.click(screen.getByTestId("task-retries-count-2"));
+    expect(trigger).toHaveTextContent("2 retries");
+
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({ maxRetries: 2 });
+  });
+});
+
+describe("CreateScheduledTaskDialog overlap mode", () => {
+  // An older server lists none, and one with the release feature off only the default.
+  it.each([[[]], [["allow"]], [["allow", "skip"]]])(
+    "offers overlap modes the server accepts (%j)",
+    (modes) => {
+      render(
+        <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={scheduledTask()} />,
+        { info: { scheduled_task_overlap_modes: modes } },
+      );
+      expect(screen.queryByTestId("task-overlap-trigger") !== null).toBe(modes.length > 1);
+    },
+  );
+
+  it.each([
+    ["skip", "Skip it"],
+    ["queue", "Queue it"],
+  ] as const)("saves the picked overlap mode %s", async (mode, label) => {
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={scheduledTask()} />,
+      { info: { scheduled_task_overlap_modes: ["allow", "skip", "queue"] } },
+    );
+    closeTopLevelPopovers();
+    const trigger = screen.getByTestId("task-overlap-trigger");
+    expect(trigger).toHaveTextContent("Start it anyway");
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    fireEvent.click(screen.getByTestId(`task-overlap-${mode}`));
+    expect(trigger).toHaveTextContent(label);
+
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({ overlapMode: mode });
+  });
+
+  it("offers queuing only on a server that accepts it", () => {
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={scheduledTask()} />,
+      { info: { scheduled_task_overlap_modes: ["allow", "skip"] } },
+    );
+    closeTopLevelPopovers();
+    fireEvent.keyDown(screen.getByTestId("task-overlap-trigger"), { key: "Enter" });
+    expect(screen.getByTestId("task-overlap-skip")).toBeInTheDocument();
+    expect(screen.queryByTestId("task-overlap-queue")).not.toBeInTheDocument();
   });
 });

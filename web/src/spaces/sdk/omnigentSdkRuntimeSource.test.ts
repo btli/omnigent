@@ -89,6 +89,8 @@ function loadRuntime(
     document?: Document;
     MutationObserver?: typeof MutationObserver;
     globals?: Record<string, unknown>;
+    /** The frame's timer, for a test that needs to see what the runtime throws from one. */
+    setTimeout?: typeof setTimeout;
   } = {},
 ) {
   const listeners = new Set<(event: WindowMessage) => void>();
@@ -117,7 +119,7 @@ function loadRuntime(
     AbortController,
     crypto,
     TextEncoder,
-    setTimeout,
+    setTimeout: dom.setTimeout ?? setTimeout,
     clearTimeout,
   });
   const sdk = frameWindow.omnigent;
@@ -652,6 +654,156 @@ describe("omnigent SDK runtime", () => {
       expect(listRequests()).toHaveLength(requestsAtDispose);
     });
 
+    it("marks watch reads so the host can tell them from one-shot reads", async () => {
+      client.data.collection("cards").watch(() => undefined);
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "data.v1.list", watch: true });
+      void client.data
+        .collection("cards")
+        .list({})
+        .catch(() => undefined);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lastFrameMessage(hostPort)).not.toHaveProperty("watch");
+    });
+
+    describe("with a page cached by an earlier frame", () => {
+      const cachedContext: SpaceInitContext = {
+        ...CONTEXT,
+        cachedReads: [
+          {
+            method: "data.v1.list",
+            params: { collection: "cards", limit: 100 },
+            result: { items: [{ id: "c1" }], nextCursor: "n1" },
+            readAt: "2026-01-02T03:04:05.000Z",
+            expiresAt: "2999-01-01T00:00:00.000Z",
+          },
+        ],
+      };
+      beforeEach(async () => {
+        const runtime = loadRuntime();
+        ({ client, hostPort } = await connected(runtime, cachedContext));
+      });
+
+      it("shows it as a cached live snapshot, then replaces it with the fresh read", async () => {
+        client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: true,
+          result: { items: [{ id: "c2" }], nextCursor: null },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(snapshots[0]).toEqual({
+          status: "live",
+          items: [{ id: "c1" }],
+          nextCursor: "n1",
+          updatedAt: "2026-01-02T03:04:05.000Z",
+          error: null,
+          cached: true,
+        });
+        expect(snapshots[1]).toMatchObject({ status: "live", items: [{ id: "c2" }] });
+        expect(snapshots[1]).not.toHaveProperty("cached");
+        expect(listRequests()).toHaveLength(1);
+      });
+
+      it("does not show the cached items as valid when the fresh read fails", async () => {
+        client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+        respond(hostPort, {
+          id: lastRequestId(hostPort),
+          ok: false,
+          error: { code: "PERMISSION_DENIED", message: "no" },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+
+        expect(snapshots[1]).toMatchObject({ status: "stale", items: [], nextCursor: null });
+        expect(snapshots[1]).not.toHaveProperty("cached");
+      });
+
+      it("ignores a cached page with no items, starting loading as without a cache", async () => {
+        const runtime = loadRuntime();
+        ({ client, hostPort } = await connected(runtime, {
+          ...cachedContext,
+          cachedReads: [
+            {
+              method: "data.v1.list",
+              params: { collection: "cards", limit: 100 },
+              result: { items: [], nextCursor: null },
+              readAt: "2026-01-02T03:04:05.000Z",
+              expiresAt: "2999-01-01T00:00:00.000Z",
+            },
+          ],
+        }));
+        client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+        expect(snapshots).toEqual([
+          { status: "loading", items: [], nextCursor: null, updatedAt: null, error: null },
+        ]);
+      });
+
+      const startCards = () =>
+        client.data.collection("cards").watch((snapshot) => snapshots.push(snapshot));
+      const answerPoll = async (result: unknown) => {
+        respond(hostPort, { id: lastRequestId(hostPort), ...(result as object) });
+        await vi.advanceTimersByTimeAsync(0);
+      };
+      const emptyLoading = {
+        status: "loading",
+        items: [],
+        nextCursor: null,
+        updatedAt: null,
+        error: null,
+      };
+
+      it("gives the seed to one watch only, so a recreated watch starts loading", async () => {
+        const first = startCards();
+        await answerPoll({ ok: true, result: { items: [{ id: "c2" }], nextCursor: null } });
+        first.dispose();
+        snapshots.length = 0;
+        startCards();
+        expect(snapshots).toEqual([emptyLoading]);
+      });
+
+      it.each([
+        ["a delete", () => client.data.collection("cards").delete("c1", { ifVersion: "v1" })],
+        ["a create", () => client.data.collection("cards").create({ title: "t" })],
+        [
+          "a replace",
+          () => client.data.collection("cards").replace("c1", { title: "t" }, { ifVersion: "v1" }),
+        ],
+      ])("drops every seed once the client sends %s", async (_label, write) => {
+        void write().catch(() => undefined);
+        await vi.advanceTimersByTimeAsync(0);
+        startCards();
+        expect(snapshots).toEqual([emptyLoading]);
+      });
+
+      it("ignores a seed that expired before the watch started", async () => {
+        vi.setSystemTime(new Date("2999-01-01T00:00:01.000Z"));
+        startCards();
+        expect(snapshots).toEqual([emptyLoading]);
+      });
+
+      it.each([[undefined], ["soon"]])("ignores a seed whose expiry is %s", async (expiresAt) => {
+        const runtime = loadRuntime();
+        const seed = { ...cachedContext.cachedReads?.[0], expiresAt } as never;
+        ({ client, hostPort } = await connected(runtime, {
+          ...cachedContext,
+          cachedReads: [seed],
+        }));
+        startCards();
+        expect(snapshots).toEqual([emptyLoading]);
+      });
+
+      it("spends a seed only on the watch with its collection and limit", () => {
+        client.data.collection("notes").watch((snapshot) => snapshots.push(snapshot));
+        client.data
+          .collection("cards")
+          .watch((snapshot) => snapshots.push(snapshot), { limit: 10 });
+        startCards();
+        expect(snapshots.map((snapshot) => snapshot.items.length)).toEqual([0, 0, 1]);
+        expect(snapshots.map((snapshot) => snapshot.cached)).toEqual([undefined, undefined, true]);
+        expect(snapshots.slice(0, 2).every((snapshot) => !("cached" in snapshot))).toBe(true);
+      });
+    });
+
     it("follows the viewer's action progress, and reads it again at once on refresh", async () => {
       const progressRequests = () =>
         (hostPort.peer?.posted ?? []).filter(
@@ -821,6 +973,190 @@ describe("omnigent SDK runtime", () => {
 });
 
 // The injected SDK runs against a real DOM; each case asserts the controls it changes.
+describe("omnigent SDK pending input", () => {
+  const SESSIONS_CONTEXT: SpaceInitContext = { ...CONTEXT, capabilities: ["sessions.read"] };
+  const waiting = { sessionId: "s1", kind: "permission", count: 2, since: 1700000000 };
+
+  it("subscribes once, hands every listener the host's reports, and stops calling after unsubscribe", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const first = vi.fn();
+    const second = vi.fn();
+
+    const stopFirst = client.sessions.onPendingInputChange(first);
+    client.sessions.onPendingInputChange(second);
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "sessions.v1.pendingInput",
+        params: { subscribe: true },
+      }),
+    );
+    expect(
+      requestsOn(hostPort, 0).filter((sent) => JSON.stringify(sent).includes("pendingInput")),
+    ).toHaveLength(1);
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [waiting] } });
+    await vi.waitFor(() => expect(second).toHaveBeenCalledWith([waiting]));
+    expect(first).toHaveBeenCalledWith([waiting]);
+
+    stopFirst();
+    hostPort.postMessage({ v: 1, kind: "event", event: "sessions.pendingInput", items: [] });
+    await vi.waitFor(() => expect(second).toHaveBeenLastCalledWith([]));
+    expect(first).toHaveBeenCalledTimes(1);
+  });
+
+  it("never hands a listener an older report after a newer one", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    client.sessions.onPendingInputChange(() => undefined);
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.pendingInput" }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [waiting] } });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+    // A listener added now gets the current report on the next tick, unless a newer one comes first.
+    const late = vi.fn();
+    client.sessions.onPendingInputChange(late);
+    hostPort.postMessage({ v: 1, kind: "event", event: "sessions.pendingInput", items: [] });
+    await vi.waitFor(() => expect(late).toHaveBeenCalledWith([]));
+    await new Promise((resolve) => {
+      setTimeout(resolve, 5);
+    });
+
+    expect(late.mock.calls).toEqual([[[]]]);
+  });
+
+  it("tells onError when the viewer did not allow it", async () => {
+    // What the runtime throws from a timer (a subscriber's failing handler) lands here.
+    const uncaught: unknown[] = [];
+    const frameSetTimeout = ((handler: () => void, ms?: number) =>
+      setTimeout(() => {
+        try {
+          handler();
+        } catch (error) {
+          uncaught.push(error);
+        }
+      }, ms)) as typeof setTimeout;
+    const runtime = loadRuntime({ setTimeout: frameSetTimeout });
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const listener = vi.fn();
+    const onError = vi.fn();
+
+    // The first subscriber's handler throws; the second still hears the failure.
+    const thrown = new Error("handler bug");
+    const failing = vi.fn(() => {
+      throw thrown;
+    });
+    client.sessions.onPendingInputChange(vi.fn(), failing);
+    client.sessions.onPendingInputChange(listener, onError);
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.pendingInput" }),
+    );
+    respond(hostPort, {
+      id: lastRequestId(hostPort),
+      ok: false,
+      error: { code: "PERMISSION_DENIED", message: "Not allowed" },
+    });
+
+    await vi.waitFor(() =>
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: "PERMISSION_DENIED" })),
+    );
+    expect(failing).toHaveBeenCalled();
+    expect(listener).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(uncaught).toEqual([thrown]));
+  });
+
+  it("sends only the session and the anchor's box, and resolves when the host says it closed", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const anchor = {
+      getBoundingClientRect: () => ({ left: 4, top: 8, width: 60, height: 20 }),
+    } as unknown as Element;
+
+    const shown = client.sessions.showPendingInput("s1", { anchor });
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.showPendingInput" }),
+    );
+    // Nothing about the prompt or an answer goes either way: just whose UI, and beside what.
+    expect((lastFrameMessage(hostPort) as { params: unknown }).params).toEqual({
+      sessionId: "s1",
+      rect: { x: 4, y: 8, width: 60, height: 20 },
+    });
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "t1" } });
+    let settled: unknown = null;
+    void shown.then((result) => {
+      settled = result;
+    });
+    // Another token's close leaves this one open.
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "sessions.pendingInputClosed",
+      token: "other",
+      answered: true,
+    });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    expect(settled).toBeNull();
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "sessions.pendingInputClosed",
+      token: "t1",
+      answered: true,
+    });
+
+    await expect(shown).resolves.toEqual({ answered: true });
+  });
+
+  it("settles an open answer UI as not answered when the client is disposed", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const anchor = {
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1, height: 1 }),
+    } as unknown as Element;
+
+    const shown = client.sessions.showPendingInput("s1", { anchor });
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.showPendingInput" }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "t1" } });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    client.dispose();
+
+    await expect(shown).resolves.toEqual({ answered: false });
+  });
+
+  it("refuses to show without an anchor element, sending nothing", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const sentBefore = hostPort.peer?.posted.length ?? 0;
+
+    await expect(
+      callUntyped(client.sessions.showPendingInput, client.sessions, ["s1", {}]),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+  });
+
+  it("offers no way to answer", async () => {
+    const runtime = loadRuntime();
+    const { client } = await connected(runtime, SESSIONS_CONTEXT);
+
+    expect(Object.keys(client.sessions).sort()).toEqual([
+      "canList",
+      "list",
+      "onPendingInputChange",
+      "pendingInput",
+      "showPendingInput",
+    ]);
+  });
+});
+
 describe("omnigent SDK permission guards", () => {
   const READ_ONLY_REASON = "You can view this space but not change it.";
   const ACTION_REASON = "Running actions needs Can edit access to this space.";

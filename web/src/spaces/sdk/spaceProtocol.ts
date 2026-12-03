@@ -50,7 +50,18 @@ export const SPACE_DATA_METHODS = [
   "data.v1.replace",
   "data.v1.delete",
 ] as const;
-export const SPACE_SESSION_METHODS = ["sessions.v1.list"] as const;
+/**
+ * `sessions.v1.pendingInput` says which of the viewer's sessions wait for their answer (a question
+ * or a permission approval), and with `subscribe` keeps telling the frame as that changes.
+ * `sessions.v1.showPendingInput` asks Omnigent to show a session's own answer UI beside an element,
+ * after a click in the space. Omnigent draws that UI and takes the answer itself: space code never
+ * sees the question, its options or the answer, and has no way to answer.
+ */
+export const SPACE_SESSION_METHODS = [
+  "sessions.v1.list",
+  "sessions.v1.pendingInput",
+  "sessions.v1.showPendingInput",
+] as const;
 /**
  * Open an Omnigent page. They need no capability: the page is one the viewer could open by
  * URL, nothing starts until the viewer acts on it, and the host opens it only right after a
@@ -102,6 +113,8 @@ export const SPACE_METHOD_CAPABILITY: Record<SpaceMethod, SpaceCapability | null
   "data.v1.replace": "data.write",
   "data.v1.delete": "data.write",
   "sessions.v1.list": "sessions.read",
+  "sessions.v1.pendingInput": "sessions.read",
+  "sessions.v1.showPendingInput": "sessions.read",
   "navigation.v1.newSession": null,
   "navigation.v1.openSession": null,
   "navigation.v1.newAutomation": null,
@@ -200,6 +213,19 @@ export interface SpaceInitContext {
   colorScheme: "light" | "dark";
   /** A template preview: data lives in memory and actions are off. Older hosts omit it. */
   preview?: boolean;
+  /** Watch reads an earlier frame of this app made in the same context; see `spaceWatchCache`. */
+  cachedReads?: SpaceCachedRead[];
+}
+
+/** A `data.v1.list` first page, in the SDK's shape, that a watch read before. */
+export interface SpaceCachedRead {
+  method: "data.v1.list";
+  params: { collection: string; limit?: number };
+  result: { items: unknown[]; nextCursor: string | null };
+  /** When the host read it (ISO 8601). */
+  readAt: string;
+  /** When the frame must stop using it (ISO 8601). */
+  expiresAt: string;
 }
 
 export interface SpaceInitMessage {
@@ -215,6 +241,8 @@ export interface SpaceRequestMessage {
   method: SpaceMethod;
   params: Record<string, unknown>;
   deadlineMs: number;
+  /** Set by a watch's poll: the host may keep this read's result for a later frame. */
+  watch?: true;
 }
 
 export interface SpaceCancelMessage {
@@ -244,8 +272,47 @@ export interface SpaceAgentStartingMessage {
   starting: boolean;
 }
 
+/** What a session waits for the viewer to answer. */
+export type SpacePendingInputKind = "question" | "permission" | "other";
+
+/** One of the viewer's sessions waiting for their answer, as a space sees it: never the content. */
+export interface SpacePendingInputItem {
+  sessionId: string;
+  /** The oldest waiting prompt's kind. */
+  kind: SpacePendingInputKind;
+  /** How many prompts wait. */
+  count: number;
+  /** When the session last changed, on the clock `sessions.v1.list` reports `updatedAt` in. */
+  since: number;
+}
+
+/** The sessions waiting for the viewer's answer changed, after `sessions.v1.pendingInput` subscribed. */
+export interface SpacePendingInputEventMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "sessions.pendingInput";
+  items: SpacePendingInputItem[];
+}
+
+/**
+ * The answer UI that `sessions.v1.showPendingInput` opened (named by its `token`) closed;
+ * `answered` says whether the session no longer waits for the viewer.
+ */
+export interface SpacePendingInputClosedMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "sessions.pendingInputClosed";
+  token: string;
+  answered: boolean;
+}
+
 export type SpaceFrameMessage = SpaceRequestMessage | SpaceCancelMessage;
-export type SpaceHostMessage = SpaceInitMessage | SpaceResponseMessage | SpaceAgentStartingMessage;
+export type SpaceHostMessage =
+  | SpaceInitMessage
+  | SpaceResponseMessage
+  | SpaceAgentStartingMessage
+  | SpacePendingInputEventMessage
+  | SpacePendingInputClosedMessage;
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -400,7 +467,7 @@ export function parseFrameMessage(data: unknown): FrameMessageParseResult {
   if (data.kind !== "request") {
     return { ok: false, reason: "unknown message kind", requestId };
   }
-  const allowed = ["v", "kind", "id", "method", "params", "deadlineMs"];
+  const allowed = ["v", "kind", "id", "method", "params", "deadlineMs", "watch"];
   if (Object.keys(data).some((key) => !allowed.includes(key))) {
     return { ok: false, reason: "unexpected request fields", requestId };
   }
@@ -409,6 +476,9 @@ export function parseFrameMessage(data: unknown): FrameMessageParseResult {
   }
   if (!isPlainObject(data.params)) {
     return { ok: false, reason: "params must be an object", requestId };
+  }
+  if (data.watch !== undefined && data.watch !== true) {
+    return { ok: false, reason: "watch must be true when present", requestId };
   }
   if (
     (data.method === "data.v1.create" || data.method === "data.v1.replace") &&
@@ -429,6 +499,7 @@ export function parseFrameMessage(data: unknown): FrameMessageParseResult {
       method: data.method,
       params: data.params,
       deadlineMs,
+      ...(data.watch === true ? { watch: true as const } : {}),
     },
   };
 }

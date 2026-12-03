@@ -60,6 +60,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   var pending = new Map();
   var watches = new Set();
   var requestCounter = 0;
+  // Pages an earlier frame read, each used by at most one watch and dropped by any write.
+  var seeds = [];
 
   function randomKey() {
     var bytes = new Uint8Array(16);
@@ -123,6 +125,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     if (data.kind === 'init' && initContext === null && data.context && typeof data.context === 'object') {
       initContext = data.context;
+      seeds = Array.isArray(data.context.cachedReads) ? data.context.cachedReads.slice() : [];
       startPermissionGuards(initContext);
       var waiters = connectWaiters;
       connectWaiters = [];
@@ -133,6 +136,14 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
     if (data.kind === 'event' && data.event === 'agent.starting' && typeof data.starting === 'boolean') {
       setAgentStarting(data.starting);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'sessions.pendingInput' && Array.isArray(data.items)) {
+      deliverPendingInput(data.items);
+      return;
+    }
+    if (data.kind === 'event' && data.event === 'sessions.pendingInputClosed' && typeof data.token === 'string') {
+      settlePendingInputShown(data.token, data.answered === true);
       return;
     }
     if (data.kind !== 'response' || typeof data.id !== 'string') {
@@ -290,8 +301,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     );
   }
 
-  function call(method, params, options, operationId) {
+  function call(method, params, options, operationId, watchRead) {
     options = options || {};
+    if (MUTATING.indexOf(method) !== -1) {
+      seeds = [];
+    }
     if (disposed) {
       return rejected('DISPOSED', 'The Omnigent client was disposed', operationId);
     }
@@ -315,6 +329,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     var id = 'r' + requestCounter + '_' + randomKey().slice(0, 8);
     var deadlineMs = clamp(options.timeoutMs, LIMITS.defaultDeadlineMs, LIMITS.minDeadlineMs, LIMITS.maxDeadlineMs);
     var message = { v: PROTOCOL, kind: 'request', id: id, method: method, params: params, deadlineMs: deadlineMs };
+    if (watchRead === true) {
+      // Tells the host this read belongs to a watch, whose result it may keep for a later frame.
+      message.watch = true;
+    }
     var size = byteLength(message);
     if (size < 0) {
       return rejected('INVALID_ARGUMENT', 'The request is not JSON-serializable', operationId);
@@ -399,6 +417,29 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     }
   }
 
+  // Takes the seed for this collection and limit: a seed serves one watch, used or not. It must
+  // hold items and not be expired by this frame's clock; otherwise the watch starts loading.
+  function takeSeed(name, limit) {
+    for (var i = 0; i < seeds.length; i += 1) {
+      var read = seeds[i];
+      if (read && read.method === 'data.v1.list' && read.params && read.params.collection === name &&
+          read.params.limit === limit && read.params.cursor === undefined) {
+        seeds.splice(i, 1);
+        var expiresAt = typeof read.expiresAt === 'string' ? Date.parse(read.expiresAt) : NaN;
+        if (read.result && Array.isArray(read.result.items) && read.result.items.length > 0 &&
+            expiresAt > Date.now()) {
+          return {
+            items: read.result.items,
+            nextCursor: typeof read.result.nextCursor === 'string' ? read.result.nextCursor : null,
+            readAt: typeof read.readAt === 'string' ? read.readAt : null,
+          };
+        }
+        return null;
+      }
+    }
+    return null;
+  }
+
   function makeCollection(name) {
     requireString(name, 'Collection name');
     var collection = {
@@ -471,6 +512,12 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         var timer = null;
         var controller = null;
         var snapshot = { status: 'loading', items: [], nextCursor: null, updatedAt: null, error: null };
+        // A page an earlier frame of this app read with the same arguments shows at once, live
+        // and marked cached, until this watch's own first read replaces or discards it.
+        var remembered = takeSeed(name, limit);
+        if (remembered !== null) {
+          snapshot = { status: 'live', items: remembered.items, nextCursor: remembered.nextCursor, updatedAt: remembered.readAt, error: null, cached: true };
+        }
         function emit() {
           var frozen = Object.freeze(Object.assign({}, snapshot));
           try {
@@ -493,7 +540,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             return;
           }
           controller = new AbortController();
-          collection.list({ limit: limit }, { signal: controller.signal }).then(
+          call('data.v1.list', { collection: name, limit: limit }, { signal: controller.signal }, undefined, true).then(
             function (page) {
               if (!active) {
                 return;
@@ -515,6 +562,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
               }
               failures += 1;
               var terminal = !error || TERMINAL_WATCH_CODES.indexOf(error.code) !== -1;
+              if (snapshot.cached) {
+                // Cached items are not shown as valid once the read they stood in for failed.
+                snapshot = { status: 'loading', items: [], nextCursor: null, updatedAt: null, error: null };
+              }
               snapshot = {
                 status: terminal || failures >= LIMITS.watchStaleAfterFailures ? 'stale' : 'reconnecting',
                 items: snapshot.items,
@@ -553,6 +604,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
 
   var COLLECTION_WATCH_USAGE = 'Call collection.watch(function (snapshot) { ... }, { intervalMs: 2000 }); it returns { dispose }. ' +
     'Each snapshot is { status, items, nextCursor, updatedAt, error }: status is loading, live, reconnecting or stale, ' +
+    'and a first snapshot with cached: true is the page read on an earlier load, shown while the new read is on its way (never create records because something is missing from it), ' +
     'and items holds the first page of records as { id, version, value, createdAt, updatedAt, createdBy, updatedBy }.';
   var ACTION_WATCH_USAGE = 'Call client.agent.watch(function (snapshot) { ... }, { actionIds: [receipt.actionId] }), ' +
     'or receipt.watch(function (snapshot) { ... }) on what agent.request resolves with; it returns { refresh, dispose }. ' +
@@ -732,11 +784,87 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return Object.freeze(handle);
   }
 
+  // Which of the viewer's sessions wait for their answer: the host pushes changes once a listener
+  // subscribed. Only IDs, kinds, counts and times arrive; the host shows and takes the answer.
+  var pendingInputListeners = [];
+  var pendingInputItems = null;
+  // Counts the host's reports, so a listener's first call never brings an older one after a newer.
+  var pendingInputReports = 0;
+  var pendingInputSubscribing = false;
+  function copyPendingInput(items) {
+    return Object.freeze(items.map(function (item) { return Object.freeze(Object.assign({}, item)); }));
+  }
+  function deliverPendingInput(items) {
+    pendingInputReports += 1;
+    pendingInputItems = copyPendingInput(items);
+    pendingInputListeners.slice().forEach(function (entry) {
+      try { entry.listener(pendingInputItems); } catch (error) { setTimeout(function () { throw error; }, 0); }
+    });
+  }
+  function onPendingInputChange(listener, onError) {
+    if (typeof listener !== 'function') {
+      throw new TypeError('onPendingInputChange needs a function');
+    }
+    var entry = { listener: listener, onError: typeof onError === 'function' ? onError : null };
+    pendingInputListeners.push(entry);
+    if (pendingInputItems !== null) {
+      var current = pendingInputItems;
+      var report = pendingInputReports;
+      setTimeout(function () {
+        // A newer report already reached this listener: the one it was added with is out of date.
+        if (report === pendingInputReports && pendingInputListeners.indexOf(entry) !== -1) listener(current);
+      }, 0);
+    } else if (!pendingInputSubscribing) {
+      pendingInputSubscribing = true;
+      call('sessions.v1.pendingInput', { subscribe: true }, {}).then(function (result) {
+        pendingInputSubscribing = false;
+        deliverPendingInput((result && result.items) || []);
+      }, function (error) {
+        pendingInputSubscribing = false;
+        // One listener's failing handler doesn't keep the failure from the others.
+        pendingInputListeners.slice().forEach(function (other) {
+          if (!other.onError) return;
+          try { other.onError(error); } catch (thrown) { setTimeout(function () { throw thrown; }, 0); }
+        });
+      });
+    }
+    return function unsubscribe() {
+      var index = pendingInputListeners.indexOf(entry);
+      if (index !== -1) pendingInputListeners.splice(index, 1);
+    };
+  }
+  // The answer UI Omnigent opened for showPendingInput, by token, until it closes.
+  var pendingInputShown = new Map();
+  function settlePendingInputShown(token, answered) {
+    var resolve = pendingInputShown.get(token);
+    if (!resolve) return;
+    pendingInputShown.delete(token);
+    resolve(Object.freeze({ answered: answered }));
+  }
+  function showPendingInput(sessionId, options) {
+    options = options || {};
+    var anchor = options.anchor;
+    if (!anchor || typeof anchor.getBoundingClientRect !== 'function') {
+      return rejected('INVALID_ARGUMENT', 'showPendingInput needs an anchor element');
+    }
+    return call('sessions.v1.showPendingInput', { sessionId: sessionId, rect: rectOf(anchor) }, options).then(function (result) {
+      var token = result && result.token;
+      if (typeof token !== 'string') {
+        throw new OmnigentError('INTERNAL', 'The host answered without a token', false);
+      }
+      return new Promise(function (resolve) { pendingInputShown.set(token, resolve); });
+    });
+  }
+
   function dispose() {
     if (disposed) {
       return;
     }
     disposed = true;
+    Array.from(pendingInputShown.keys()).forEach(function (token) {
+      settlePendingInputShown(token, false);
+    });
+    pendingInputListeners = [];
     Array.from(watches).forEach(function (watch) {
       watch.dispose();
     });
@@ -974,6 +1102,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         list: function (params, options) {
           return call('sessions.v1.list', params || {}, options);
         },
+        pendingInput: function (options) {
+          return call('sessions.v1.pendingInput', {}, options);
+        },
+        onPendingInputChange: onPendingInputChange,
+        showPendingInput: showPendingInput,
       }),
       navigation: Object.freeze({
         newSession: function (params, options) {
