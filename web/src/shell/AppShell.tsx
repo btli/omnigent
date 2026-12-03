@@ -501,6 +501,8 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     (hasRoleIdentity ? null : breadcrumbConv?.labels?.[PROJECT_LABEL_KEY]) ??
     null;
   const headerProjectIcon = factoryProject?.icon ?? headerProjectSummary?.icon ?? null;
+  const headerProjectLucideIcon = headerProjectSummary?.lucide_icon ?? null;
+  const headerProjectColor = headerProjectSummary?.color ?? null;
   const headerTitleLinkTo =
     isChildSession && activeSession?.parentSessionId
       ? `/c/${activeSession.parentSessionId}`
@@ -583,6 +585,8 @@ function useHeaderConversation(conversationId: string | undefined, conversations
         ? projectHomePath(factoryProject.name, roleProjectId)
         : undefined,
     projectReadOnly: hasFixedFactoryProject(activeSession) || hasFixedFactoryProject(activeConv),
+    projectLucideIcon: headerProjectLucideIcon,
+    projectColor: headerProjectColor,
     titleLinkTo: headerTitleLinkTo,
     actionConversation,
     canShare,
@@ -3876,6 +3880,8 @@ function AppShellImpl() {
                       )
                     }
                     projectReadOnly={header.projectReadOnly}
+                    projectLucideIcon={header.projectLucideIcon}
+                    projectColor={header.projectColor}
                     titleLinkTo={header.titleLinkTo}
                     pageTitle={
                       projectHomeName !== null ? (
