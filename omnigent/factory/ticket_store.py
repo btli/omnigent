@@ -17,13 +17,14 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar, cast
 
-from sqlalchemy import LargeBinary, delete, func, select, type_coerce, update
+from sqlalchemy import LargeBinary, delete, func, select, tuple_, type_coerce, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import Session, defer
 from sqlalchemy.orm.attributes import set_committed_value
 
 from omnigent.db.db_models import (
+    PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
     SqlProject,
     SqlProjectIdentity,
     SqlProjectTicket,
@@ -32,16 +33,20 @@ from omnigent.db.db_models import (
     current_workspace_id,
 )
 from omnigent.db.envelope import (
+    FACTORY_ENVELOPE_DOMAIN,
     EnvelopeDecodeError,
     EnvelopedJSON,
     EnvelopedText,
     EnvelopeSizeError,
+    EnvelopeWorkspaceError,
+    open_json_envelope_page,
 )
 from omnigent.db.envelope_rows import (
     envelope_row_query,
     flush_envelope_rows,
     get_envelope_row,
     open_envelope_rows_with_values,
+    record_unreadable_row,
     select_envelope_rows,
 )
 from omnigent.db.keyset import keyset_after
@@ -53,6 +58,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Project
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
+from omnigent.factory.ticket_kinds import project_kinds
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.uuid import parse_uuid as parse_id
 
@@ -460,6 +466,7 @@ class SqlAlchemyProjectTicketStore:
                 created_at=now,
                 updated_at=now,
             )
+            _keep_filter_columns(session, row)
             session.add(row)
             created = {**(payload or {}), **recorded}
             session.add(_event_row(row, 0, "created", created, actor, now, self._session_ids))
@@ -726,6 +733,7 @@ class SqlAlchemyProjectTicketStore:
             moves = set(changes) == {"stage_id"} and stage_id != row.stage_id
             for name, value in changes.items():
                 setattr(row, name, value)
+            _keep_filter_columns(session, row)
             _append(
                 session,
                 row,
@@ -832,6 +840,8 @@ class SqlAlchemyProjectTicketStore:
             ]
             if events and change.latest_update is not None:
                 row.latest_update = change.latest_update
+            if changed or events:
+                _keep_filter_columns(session, row)
             flush_envelope_rows(session)
             return _ticket(row), [_event(event, self._session_ids) for event in events]
 
@@ -1094,6 +1104,50 @@ class SqlAlchemyProjectTicketStore:
                 (event.workspace_id, event.project_id, event.ticket_id, event.id),
             )
             return _event(row, self._session_ids) if row is not None else None
+
+    def notification_events(
+        self, events: Sequence[PendingNotification]
+    ) -> dict[str, TicketEvent | EnvelopeDecodeError]:
+        """Open one gated outbox page, retaining damage in its event's slot."""
+        if len(events) > OUTBOX_PAGE_MAX:
+            raise TicketStoreError("notification page exceeds its bound")
+        workspace = current_workspace_id()
+        if any(event.workspace_id != workspace for event in events):
+            raise EnvelopeWorkspaceError("notification page requires its workspace scope")
+        if not events:
+            return {}
+        table = SqlProjectTicketEvent
+        query = (
+            select(table)
+            .where(
+                table.workspace_id == workspace,
+                tuple_(table.project_id, table.ticket_id, table.id).in_(
+                    [(event.project_id, event.ticket_id, event.id) for event in events]
+                ),
+            )
+            .limit(OUTBOX_PAGE_MAX)
+        )
+        with self._session("select_ticket_notification_page") as session:
+            rows = list(session.execute(envelope_row_query(query, table)))
+            payloads = open_json_envelope_page(
+                workspace,
+                [row[1] for row in rows],
+                max_stored_bytes=PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
+                domain=FACTORY_ENVELOPE_DOMAIN,
+            )
+            result: dict[str, TicketEvent | EnvelopeDecodeError] = {}
+            for (row, _stored), payload in zip(rows, payloads, strict=True):
+                if not isinstance(payload, dict | EnvelopeDecodeError):
+                    payload = EnvelopeDecodeError("notification payload must be an object")
+                if isinstance(payload, EnvelopeDecodeError):
+                    record_unreadable_row(
+                        table, (workspace, row.project_id, row.ticket_id, row.id)
+                    )
+                    result[row.id] = payload
+                else:
+                    set_committed_value(row, "payload", payload)
+                    result[row.id] = _event(row, self._session_ids)
+            return result
 
     def set_notification_state(
         self,
@@ -1496,6 +1550,34 @@ def _delete_child_batch(
     return len(ids)
 
 
+def owner_filter_id(requested_by: str | None) -> str | None:
+    """Preserve the authenticated requester's canonical ID for its owner lane."""
+    return requested_by or None
+
+
+def _keep_filter_columns(session: Session, row: SqlProjectTicket) -> None:
+    """Derive filter values from current sources, preserving every encrypted label."""
+    # Import locally: assignee encoding also uses this store's id parser.
+    from omnigent.factory.assignees import assigned_identity
+
+    labels = {label["key"]: label.get("value", "") for label in row.labels}
+    row.owner_id = owner_filter_id(row.requested_by)
+    row.assignee_id = assigned_identity(labels.get("assignee"))
+    kind = labels.get("kind")
+    config: dict[str, Any] = {}
+    if kind:
+        with session.no_autoflush:
+            project = session.get(
+                SqlProject,
+                (
+                    current_workspace_id() if row.workspace_id is None else row.workspace_id,
+                    row.project_id,
+                ),
+            )
+        config = project_entity(project).config if project is not None else {}
+    row.kind = kind if kind and kind in project_kinds(config) else None
+
+
 def _lock_project(session: Session, project_id: str) -> Project | None:
     row = session.get(SqlProject, (current_workspace_id(), project_id), with_for_update=True)
     return project_entity(row) if row is not None else None
@@ -1737,6 +1819,7 @@ def move_locked_ticket(
     """
     ticket.stage_id = stage_id
     ticket.latest_update = latest_update
+    _keep_filter_columns(session, ticket)
     if not _has_room(ticket, stage_move=True):
         ticket.updated_at = now_epoch()
         return False
