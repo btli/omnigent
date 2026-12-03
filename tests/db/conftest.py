@@ -22,9 +22,13 @@ import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
+import sqlalchemy as sa
 from sqlalchemy import Engine
+
+from omnigent.db.utils import clear_engine_cache
 
 # One lock file per runner; all workers on the host contend on it.
 _CRDB_SCHEMA_LOCK = Path(tempfile.gettempdir()) / "omnigent-crdb-schema-ddl.lock"
@@ -42,6 +46,7 @@ def _runs_schema_ddl(node: pytest.Item) -> bool:
         "db_uri" in fixtures
         or "dispatch_migration_engine" in fixtures
         or "previous_revision_engine" in fixtures
+        or "scratch_database_uri" in fixtures
         or parameters.get("db_engine") == "configured"
     )
 
@@ -81,3 +86,32 @@ def record_terminators(monkeypatch: pytest.MonkeyPatch) -> Callable[[Engine], li
         return terminators
 
     return _record
+
+
+@pytest.fixture()
+def scratch_database_uri(tmp_path: Path) -> Iterator[str]:
+    """An empty database's URI: on ``OMNIGENT_TEST_DB_URI``'s server when set, else SQLite.
+
+    For migration tests that step through revisions, so the engine lanes run them
+    without rewinding the shared, head-migrated worker database. Dropped afterwards.
+    """
+    root_uri = os.environ.get("OMNIGENT_TEST_DB_URI")
+    if not root_uri:
+        yield f"sqlite:///{tmp_path / 'scratch.db'}"
+        clear_engine_cache()
+        return
+    admin = sa.create_engine(root_uri, isolation_level="AUTOCOMMIT")
+    name = f"scratch_{uuid4().hex}"
+    quoted = admin.dialect.identifier_preparer.quote(name)
+    try:
+        with admin.connect() as conn:
+            conn.execute(sa.text(f"CREATE DATABASE {quoted}"))
+        try:
+            yield admin.url.set(database=name).render_as_string(hide_password=False)
+        finally:
+            clear_engine_cache()
+            cascade = " CASCADE" if admin.dialect.name == "cockroachdb" else ""
+            with admin.connect() as conn:
+                conn.execute(sa.text(f"DROP DATABASE {quoted}{cascade}"))
+    finally:
+        admin.dispose()
