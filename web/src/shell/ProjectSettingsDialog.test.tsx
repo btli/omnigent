@@ -102,7 +102,7 @@ vi.mock("./WorkspacePicker", () => ({
 // Response handlers run only when the corresponding request reaches fetch.
 const projectGet = vi.fn<() => Promise<Project>>();
 const projectPatch = vi.fn<(id: string, config: ProjectConfig) => Promise<Project>>();
-const projectPost = vi.fn<(name: string) => Promise<Project>>();
+const projectPost = vi.fn<(name: string, config?: ProjectConfig) => Promise<Project>>();
 
 function renderDialog(projectId: string | null = "p_1") {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -164,8 +164,8 @@ beforeEach(() => {
       return Response.json(await projectPatch(path.split("/").at(-1)!, config));
     }
     if (method === "POST" && path === "/v1/projects") {
-      const { name } = JSON.parse(String(init?.body));
-      return Response.json(await projectPost(name));
+      const { name, config } = JSON.parse(String(init?.body));
+      return Response.json(await projectPost(name, config));
     }
     throw new Error(`Unexpected request: ${method} ${path}`);
   });
@@ -451,8 +451,8 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByTestId("project-settings-worktree"));
     fireEvent.click(screen.getByTestId("project-settings-save"));
 
-    await waitFor(() => expect(projectPost).toHaveBeenCalledWith("Work"));
-    expect(projectPatch).toHaveBeenCalledWith("p_new", { use_worktree: true });
+    await waitFor(() => expect(projectPost).toHaveBeenCalledWith("Work", { use_worktree: true }));
+    expect(projectPatch).not.toHaveBeenCalled();
   });
 
   it("persists host, workspace, and agent from a seeded config on save", async () => {
