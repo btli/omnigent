@@ -25,6 +25,7 @@ from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeE
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import project_config_view
+from omnigent.project_colors import with_project_color
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
@@ -174,6 +175,8 @@ def create_projects_router(
     ) -> dict[str, Any]:
         """Create a new, empty project owned by the caller.
 
+        Without an emoji or color, it gets the caller's least-used palette color.
+
         :param request: The incoming request, used to identify the user.
         :param body: Project payload (name).
         :returns: The created project as a serialized dict.
@@ -184,12 +187,9 @@ def create_projects_router(
         await _require_private_source(request, user_id)
         if body.factory_enabled:
             await _validate_factory_runtime(request, user_id, body.config)
+        config = await asyncio.to_thread(with_project_color, project_store, user_id, body.config)
         project = await asyncio.to_thread(
-            project_store.create,
-            uuid.uuid4().hex,
-            body.name,
-            user_id,
-            body.config,
+            project_store.create, uuid.uuid4().hex, body.name, user_id, config
         )
         # Push the change to the owner's other connected clients so their
         # sidebars pick up the new folder without a reload.
