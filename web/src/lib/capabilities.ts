@@ -88,7 +88,9 @@ export type FeatureKey =
   | "pull_requests_v2"
   | "shared_session_updates_socket"
   | "factory"
-  | "host_stats";
+  | "host_stats"
+  /** A2UI surfaces; off means rows only, no renderer chunk and no /a2ui/ requests. */
+  | "a2ui";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
