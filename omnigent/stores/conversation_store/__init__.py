@@ -246,6 +246,12 @@ _LABEL_SWAP_ATTEMPTS = 5
 
 # Creation provenance only; this does not confer parentage or permissions.
 CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id"
+# Server-owned: the project identity a session was started as. Forks don't copy it.
+PROJECT_IDENTITY_LABEL_KEY = "omnigent.project_identity_id"
+# Server-owned: creation has reserved the role but can still roll back.
+PROJECT_IDENTITY_PENDING_LABEL_KEY = "omnigent.project_identity_pending"
+# Server-owned approval provenance, inherited independently of identity binding.
+ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
 MAX_SESSION_FAMILY_MEMBERS = 100
 
@@ -868,7 +874,9 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def get_conversations(self, conversation_ids: list[str]) -> dict[str, Conversation]:
+    def get_conversations(
+        self, conversation_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, Conversation]:
         """
         Fetch a batch of conversations by id in a single round-trip.
 
@@ -883,6 +891,7 @@ class ConversationStore(ABC):
             e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are
             tolerated. Empty input returns an empty map without
             touching the database.
+        :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: Mapping ``{conversation_id: Conversation}``. Ids that
             don't resolve to a row are omitted (the caller decides
             whether a missing id is an error), so the result may be
@@ -2252,8 +2261,15 @@ class ConversationStore(ABC):
         git_branch: str | None = None,
         expected_binding: ProfileHostBinding | None = None,
         replace_stale_runner: bool = False,
+        expected_runner_id: str | None = None,
     ) -> ProfileHostBinding:
-        """Bind host/profile; stale replacement requires the expected binding on the same host."""
+        """
+        Bind host/profile; stale replacement requires the expected binding on the same host.
+
+        :param expected_runner_id: Bind only while the session's runner is still this
+            one (a sandbox launch's claim) and it has no other host, even a deleted one.
+        :raises ValueError: If the binding no longer matches what the caller expected.
+        """
         raise NotImplementedError
 
     def rollback_profiled_host(
@@ -2346,6 +2362,8 @@ class ConversationStore(ABC):
         runner_id: str,
         *,
         limit: int | None = None,
+        after: str | None = None,
+        label_keys: tuple[str, ...] | None = None,
     ) -> list[Conversation]:
         """
         Return the conversations bound to the given ``runner_id``.
@@ -2362,6 +2380,8 @@ class ConversationStore(ABC):
             ``"runner_token_a1b2c3d4..."``.
         :param limit: The maximum number of conversations to return, taking the first
             ones by id, in id order, e.g. ``51``. ``None`` returns all of them.
+        :param after: Exclusive session-id cursor for bounded recovery scans.
+        :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: List of :class:`Conversation` entities with
             ``runner_id`` matching the given value.
         """

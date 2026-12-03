@@ -3,8 +3,10 @@
 The page reads only through the workspace API, so this runs its own server, with
 ``workspace_api_server_access``, ``workspace_sidebar_v2`` and ``pull_requests_v2`` on, and a
 real host whose ``gh`` is the stand-in in ``_pull_request_page_gh.py``. A draft PR's list row
-marks it ready through the host. With ``pull_requests_v2`` off, the same host's session shows
-the classic page in the tabs sidebar.
+marks it ready through the host, and the list's Link a PR button and ⌘K open the link picker,
+which links a pasted PR through the host. A PR link in the chat opens a menu that shows the PR
+in a sidebar tab. With ``pull_requests_v2`` off, the same host's session shows the classic page
+in the tabs sidebar.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -28,6 +31,7 @@ from tests.e2e_ui.github._gh_shim import gh_calls
 from tests.e2e_ui.github._pull_request_page_gh import (
     fake_state,
     pull_request_config,
+    take_pull_request_off_branch,
     write_fake_gh,
 )
 
@@ -42,13 +46,17 @@ class PullRequestSession:
     base_url: str
     session_id: str
     gh_binary: Path
+    agent_name: str
 
 
 @contextmanager
-def _pull_request_stack(tmp_path: Path, *, draft: bool = False) -> Iterator[PullRequestSession]:
-    """A session on a real host, in a checkout of the PR's branch, with the PR linked.
+def _pull_request_stack(
+    tmp_path: Path, *, draft: bool = False, linked: bool = True
+) -> Iterator[PullRequestSession]:
+    """A session on a real host, in a checkout of the PR's branch.
 
     :param draft: Whether the PR starts as a draft.
+    :param linked: Whether the PR starts linked to the session.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -92,21 +100,23 @@ def _pull_request_stack(tmp_path: Path, *, draft: bool = False) -> Iterator[Pull
         agents = client.get("/v1/agents", params={"limit": 100})
         agents.raise_for_status()
         # An SDK agent needs no CLI on the host, and no turn runs here.
-        agent_id = next(
-            agent["id"] for agent in agents.json()["data"] if agent.get("harness") == "claude-sdk"
+        agent = next(
+            agent for agent in agents.json()["data"] if agent.get("harness") == "claude-sdk"
         )
+        agent_id = agent["id"]
         created = client.post(
             "/v1/sessions",
             json={"agent_id": agent_id, "host_id": stack.host_id, "workspace": str(workspace)},
         )
         created.raise_for_status()
         session_id = created.json()["id"]
-        response = client.post(
-            f"/v1/sessions/{session_id}/resources/github/prs",
-            json={"url": _PR_URL, "action": "attach"},
-        )
-        response.raise_for_status()
-        yield PullRequestSession(stack.base_url, session_id, binary)
+        if linked:
+            response = client.post(
+                f"/v1/sessions/{session_id}/resources/github/prs",
+                json={"url": _PR_URL, "action": "attach"},
+            )
+            response.raise_for_status()
+        yield PullRequestSession(stack.base_url, session_id, binary, agent["name"])
 
 
 @pytest.fixture
@@ -120,6 +130,13 @@ def pull_request_session(built_spa: None, tmp_path: Path) -> Iterator[PullReques
 def draft_pull_request_session(built_spa: None, tmp_path: Path) -> Iterator[PullRequestSession]:
     """The same host and linked PR, as a draft."""
     with _pull_request_stack(tmp_path, draft=True) as session:
+        yield session
+
+
+@pytest.fixture
+def unlinked_pull_request_session(built_spa: None, tmp_path: Path) -> Iterator[PullRequestSession]:
+    """The same host, with no PR linked to the session yet."""
+    with _pull_request_stack(tmp_path, linked=False) as session:
         yield session
 
 
@@ -145,9 +162,21 @@ def _row_in_group(sidebar: Locator, group: str) -> Locator:
     )
 
 
-def _assert_no_gh_call_failed(binary: Path) -> None:
-    """Every ``gh`` call the host made was one the stand-in knows, and none failed."""
-    failed = [call["args"] for call in gh_calls(binary) if call["rc"] != 0]
+def _assert_no_gh_call_failed(binary: Path, *, branch_pull_request: bool = True) -> None:
+    """Every ``gh`` call the host made was one the stand-in knows, and none failed.
+
+    :param branch_pull_request: Whether the checkout's branch has a PR; without one, the
+        host's read of the branch's PR fails with exit 1, as it does with gh.
+    """
+
+    def expected_failure(call: dict[str, Any]) -> bool:
+        args = call["args"]
+        branch_read = args[:3] == ["pr", "view", "--json"] and len(args) == 4
+        return not branch_pull_request and branch_read and call["rc"] == 1
+
+    failed = [
+        call["args"] for call in gh_calls(binary) if call["rc"] != 0 and not expected_failure(call)
+    ]
     assert failed == [], failed
 
 
@@ -186,6 +215,89 @@ def test_a_draft_list_row_is_marked_ready_through_the_host(
     _assert_no_gh_call_failed(session.gh_binary)
 
 
+def test_link_a_pr_and_the_command_palette_open_the_link_picker(
+    page: Page, unlinked_pull_request_session: PullRequestSession
+) -> None:
+    """The list's Link a PR button and ⌘K both open the picker, which links a pasted PR."""
+    session = unlinked_pull_request_session
+    sidebar = _open_pull_request_list(page, session)
+    link_button = sidebar.get_by_role("button", name="Link a PR", exact=True).first
+    expect(link_button).to_be_enabled(timeout=60_000)
+    link_button.click()
+    picker = page.get_by_role("combobox", name="Link a pull request")
+    expect(picker).to_be_focused(timeout=10_000)
+    picker.press("Escape")
+    expect(picker).to_have_count(0)
+    expect(link_button).to_be_focused(timeout=10_000)
+
+    page.keyboard.press("ControlOrMeta+k")
+    palette = page.get_by_test_id("command-palette-input")
+    expect(palette).to_be_focused(timeout=10_000)
+    palette.fill("link a pull")
+    page.get_by_role("option", name=re.compile(r"Link a pull request…")).click()
+    expect(picker).to_be_focused(timeout=10_000)
+    picker.fill(_PR_URL)
+    picker.press("Enter")
+    expect(picker).to_have_count(0, timeout=30_000)
+    expect(_row_in_group(sidebar, "Open")).to_be_visible(timeout=60_000)
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_a_chat_pull_request_link_opens_its_menu(
+    page: Page, pull_request_session: PullRequestSession
+) -> None:
+    """Right-clicking the agent's PR link opens the chat's menu, which shows the PR in a tab."""
+    session = pull_request_session
+    reply = httpx.post(
+        f"{session.base_url}/v1/sessions/{session.session_id}/events",
+        json={
+            "type": "external_assistant_message",
+            "data": {"agent": session.agent_name, "text": f"I opened [the fix]({_PR_URL})."},
+        },
+        timeout=10.0,
+        trust_env=False,
+    )
+    reply.raise_for_status()
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(f"{session.base_url}/c/{session.session_id}")
+    link = page.get_by_role("link", name="the fix")
+    expect(link).to_be_visible(timeout=60_000)
+    link.click(button="right")
+    menu = page.get_by_test_id("chat-pull-request-link-menu")
+    expect(menu).to_be_visible(timeout=30_000)
+    # The session links this PR already, so linking it again is offered greyed out, with why.
+    link_item = menu.get_by_role("menuitem", name=re.compile(r"^Link to this session"))
+    expect(link_item).to_have_attribute("aria-disabled", "true", timeout=30_000)
+    expect(link_item).to_have_accessible_description("Already linked to this session.")
+    expect(menu.get_by_role("menuitem", name="Open on GitHub", exact=True)).to_be_visible()
+    expect(menu.get_by_role("menuitem", name="Copy GitHub link", exact=True)).to_be_visible()
+    # Shift+F10 opens the same menu from the keyboard.
+    page.keyboard.press("Escape")
+    expect(menu).to_have_count(0)
+    link.focus()
+    page.keyboard.press("Shift+F10")
+    expect(menu).to_be_visible(timeout=10_000)
+    # Focus starts on the greyed-out Link item, whose reason shows as a tooltip: Escape closes
+    # the tooltip, then the menu, and focus returns to the link.
+    expect(
+        page.get_by_role("tooltip").filter(has_text="Already linked to this session.")
+    ).to_be_visible(timeout=10_000)
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("tooltip")).to_have_count(0)
+    expect(menu).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(menu).to_have_count(0)
+    expect(link).to_be_focused()
+    link.click(button="right")
+    expect(menu).to_be_visible(timeout=10_000)
+    menu.get_by_role("menuitem", name="Open in workspace sidebar", exact=True).click()
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.locator(".pr-page-header[data-sections]")).to_be_visible(timeout=60_000)
+    expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(
+        timeout=60_000
+    )
+
+
 def test_the_classic_page_shows_with_pull_requests_v2_off(
     page: Page, pull_request_session: PullRequestSession
 ) -> None:
@@ -214,6 +326,30 @@ def test_the_classic_page_shows_with_pull_requests_v2_off(
     expect(sidebar.get_by_role("row", name=name, exact=True)).to_have_count(0)
     expect(sidebar.locator(".pr-page-header[data-sections]")).to_have_count(0)
     _assert_no_gh_call_failed(pull_request_session.gh_binary)
+
+
+def test_an_empty_list_links_a_pasted_pr_in_place(
+    page: Page, unlinked_pull_request_session: PullRequestSession
+) -> None:
+    """With no PR linked or on the branch, Link a PR opens a field in place, Escape inside the
+    sidebar closes it, and a pasted link links the PR through the host."""
+    session = unlinked_pull_request_session
+    take_pull_request_off_branch(session.gh_binary)
+    sidebar = _open_pull_request_list(page, session)
+    link_button = sidebar.get_by_role("button", name="Link a PR", exact=True).last
+    link_button.click()
+    field = sidebar.get_by_role("textbox", name="Pull request link or number")
+    expect(field).to_be_focused(timeout=10_000)
+    # Escape closes the field and gives the keyboard back to the button.
+    field.press("Escape")
+    expect(link_button).to_be_focused(timeout=10_000)
+    link_button.click()
+    expect(field).to_be_focused(timeout=10_000)
+    field.fill(_PR_URL)
+    field.press("Enter")
+    expect(_row_in_group(sidebar, "Open")).to_be_visible(timeout=60_000)
+    expect(field).to_have_count(0)
+    _assert_no_gh_call_failed(session.gh_binary, branch_pull_request=False)
 
 
 @pytest.fixture(autouse=True)
