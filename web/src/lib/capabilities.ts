@@ -98,7 +98,9 @@ export type FeatureKey =
   | "factory"
   | "terminal_theme_colors"
   | "terminal_file_upload"
-  | "host_stats";
+  | "host_stats"
+  /** A2UI surfaces; off means rows only, no renderer chunk and no /a2ui/ requests. */
+  | "a2ui";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
