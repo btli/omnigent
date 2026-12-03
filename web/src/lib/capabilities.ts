@@ -102,7 +102,9 @@ export type FeatureKey =
   | "terminal_file_upload"
   | "comparison_patch_diffs"
   | "github_read_budget"
-  | "host_stats";
+  | "host_stats"
+  /** A2UI surfaces; off means rows only, no renderer chunk and no /a2ui/ requests. */
+  | "a2ui";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
