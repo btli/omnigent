@@ -4186,18 +4186,25 @@ describe("floating panel wiring", () => {
     assert.equal(h.ipc.get("omnigent:get-desktop-features")(event).floatingComposerShortcut, false);
   });
 
-  it("Find does nothing while a panel has focus, instead of searching the window behind", (t) => {
+  it("Find does nothing while a panel has focus, instead of searching the window behind", async (t) => {
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
-    const panel = { isDestroyed: () => false, getParentWindow: () => null };
+    // No composer has claimed the key in either window.
+    const notClaimed = { executeJavaScript: async () => false };
+    h.webContents.executeJavaScript = notClaimed.executeJavaScript;
+    const panel = {
+      isDestroyed: () => false,
+      getParentWindow: () => null,
+      webContents: notClaimed,
+    };
     h.api.windows.set(panel, { origin: "https://host.example", role: "panel" });
     h.api.buildMenu();
     const find = h.calls.appMenu.getMenuItemById("find");
     h.electron.BrowserWindow.getFocusedWindow = () => panel;
-    find.click();
+    await find.click();
     assert.equal(h.findBars.length, 0);
     h.electron.BrowserWindow.getFocusedWindow = () => h.win;
-    find.click();
+    await find.click();
     assert.equal(h.findBars.length, 1);
   });
 
@@ -7932,6 +7939,30 @@ describe("Close menu item", () => {
     clickClose();
     assert.equal(sentCloses(), 1);
     assert.equal(closes, 1);
+  });
+
+  it("rebuilds the menu for a change it shows, not for pick-list focus", (t) => {
+    const h = loadNavigationHarness({ serverUrl: server, savedServerUrl: server });
+    t.after(h.cleanup);
+    h.api.registerIpc();
+    h.api.createWindow();
+    h.setUrl(server);
+    h.electron.BrowserWindow.getFocusedWindow = () => h.win;
+    const report = (state) =>
+      h.ipc.get("omnigent:set-desktop-command-state")(
+        { sender: h.webContents, senderFrame: { url: server } },
+        state,
+      );
+    report({ commands: ["close"] });
+    const built = h.calls.appMenu;
+    assert.ok(built);
+
+    report({ commands: ["close"], pickListFocused: true });
+    assert.equal(h.calls.appMenu, built);
+    assert.equal(h.api.windows.get(h.win).desktopCommands.pickListFocused, true);
+
+    report({ commands: ["close", "go-back"], pickListFocused: true });
+    assert.notEqual(h.calls.appMenu, built);
   });
 
   it("names the page whose design tool's overlay holds the keys", (t) => {
