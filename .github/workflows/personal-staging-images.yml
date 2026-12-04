@@ -30,6 +30,7 @@ jobs:
       channel: ${{ steps.source.outputs.channel }}
       tag: ${{ steps.source.outputs.tag }}
       sha: ${{ steps.source.outputs.sha }}
+      a2ui: ${{ steps.a2ui.outputs.enabled }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
@@ -39,6 +40,60 @@ jobs:
 
       - name: Require separate host extras support in the source pin
         run: grep -q '^ARG OMNIGENT_HOST_EXTRAS=' deploy/docker/Dockerfile
+
+      # A2UI (upstream #15697-#15701) ships as the optional `omnigent[a2ui]` extra,
+      # resolved from integrations/a2ui, plus a web renderer built only with
+      # VITE_OMNIGENT_A2UI=true. The source Dockerfile can't build either yet: the
+      # extra's path isn't in the build context's /build tree and the web stage
+      # doesn't declare the Vite flag. When the pin carries the package, add both
+      # to this build's recipe (idempotent once the Dockerfile grows them) and the
+      # `a2ui` extra to both images. A pin without it builds as before.
+      - name: Add A2UI to the image recipe
+        id: a2ui
+        run: |
+          set -euo pipefail
+          server_extras="all,kubernetes,openshell,microsandbox,postgres,tracing,databricks,vault,hindsight"
+          host_extras="all,antigravity,hindsight"
+          enabled=false
+          if [[ -f integrations/a2ui/pyproject.toml ]] && grep -q '^a2ui = \[' pyproject.toml; then
+            python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("deploy/docker/Dockerfile")
+          text = path.read_text()
+
+
+          def add_after(text: str, present: str, anchor: str, line: str) -> str:
+              if present in text:
+                  return text
+              if text.count(anchor + "\n") != 1:
+                  raise SystemExit(f"::error::A2UI recipe: expected exactly one {anchor!r} line in {path}")
+              return text.replace(anchor + "\n", f"{anchor}\n{line}\n", 1)
+
+
+          # Vite reads the flag from the environment, so the web stage must declare it.
+          text = add_after(
+              text, "ARG VITE_OMNIGENT_A2UI=", "ARG VITE_OMNIGENT_HOST_ROUTING=false", "ARG VITE_OMNIGENT_A2UI=false"
+          )
+          # The shared builder keeps the package source, which the server's locked export
+          # (`-e ./integrations/a2ui`) and the host's editable extras install both read.
+          text = add_after(
+              text, "integrations/a2ui", "COPY sdks/ ./sdks/", "COPY integrations/a2ui/ ./integrations/a2ui/"
+          )
+          path.write_text(text)
+          PY
+            server_extras+=",a2ui"
+            host_extras+=",a2ui"
+            enabled=true
+            echo "A2UI: building both images with the a2ui extra and the web renderer."
+          else
+            echo "::notice::No A2UI package in this pin; building without it."
+          fi
+          {
+            echo "enabled=${enabled}"
+            echo "server_extras=${server_extras}"
+            echo "host_extras=${host_extras}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Resolve source tag
         id: source
@@ -120,7 +175,8 @@ jobs:
           file: deploy/docker/Dockerfile
           target: runtime
           build-args: |
-            OMNIGENT_EXTRAS=all,kubernetes,openshell,microsandbox,postgres,tracing,databricks,vault,hindsight
+            OMNIGENT_EXTRAS=${{ steps.a2ui.outputs.server_extras }}
+            VITE_OMNIGENT_A2UI=${{ steps.a2ui.outputs.enabled }}
           push: true
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.source.outputs.server_tags }}
@@ -137,7 +193,7 @@ jobs:
           file: deploy/docker/Dockerfile
           target: host
           build-args: |
-            OMNIGENT_HOST_EXTRAS=all,antigravity,hindsight
+            OMNIGENT_HOST_EXTRAS=${{ steps.a2ui.outputs.host_extras }}
           push: true
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.source.outputs.host_tags }}
@@ -219,6 +275,37 @@ jobs:
           print("OK: omnigent[all] dependencies and imports")
           PY
           done
+
+      - name: Verify A2UI in both native images
+        if: needs.build-and-push.outputs.a2ui == 'true'
+        env:
+          SERVER_DIGEST: ${{ needs.build-and-push.outputs.server_digest }}
+          HOST_DIGEST: ${{ needs.build-and-push.outputs.host_digest }}
+        run: |
+          set -euo pipefail
+          for image in "ghcr.io/btli/omnigent-server@${SERVER_DIGEST}" "ghcr.io/btli/omnigent-host@${HOST_DIGEST}"; do
+            docker run --rm -i --entrypoint /opt/venv/bin/python "$image" - <<'PY'
+          import omnigent_a2ui.integration
+          from omnigent import a2ui_integration
+
+          assert a2ui_integration.available(), "omnigent-a2ui is not importable"
+          assert a2ui_integration.tool_names(), "omnigent-a2ui registers no tools"
+          print("OK: omnigent-a2ui installed")
+          PY
+          done
+          # The web renderer is compiled in only with VITE_OMNIGENT_A2UI=true; the
+          # marker is web/scripts/check-a2ui-build.ts's A2UI_RENDERER_MARKER.
+          docker run --rm -i --entrypoint /opt/venv/bin/python "ghcr.io/btli/omnigent-server@${SERVER_DIGEST}" - <<'PY'
+          from pathlib import Path
+
+          import omnigent.server
+
+          root = Path(omnigent.server.__file__).parent / "static" / "web-ui"
+          marker = "must be a valid UAX #31 identifier"
+          hits = [p for p in root.rglob("*.js") if marker in p.read_text(errors="ignore")]
+          assert hits, f"no A2UI renderer in {root}"
+          print(f"OK: A2UI renderer in {len(hits)} web bundle file(s)")
+          PY
 
   promote-channel:
     needs: [build-and-push, native-host-check]
