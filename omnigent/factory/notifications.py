@@ -5,8 +5,10 @@ events in pages across workspaces and settles each one:
 
 - A person's comment goes to the roles it ``@``-mentions, or else to one responder
   (:func:`~omnigent.factory.responder.responder_order`), with the project's router last.
-- A move into the project's review stage hands the ticket to its Reviewer. While the
-  ticket is there, an agent's comment passes between the Reviewer and the worker.
+- A move into the project's review stage hands the ticket to its Reviewer, the first
+  one when the project names several. While the ticket is there, an agent's comment
+  passes between that Reviewer and the worker. The other reviewers aren't workers, so
+  their comments aren't passed on and the Reviewer's comments don't go to them.
 - Anything else waits for the router's digest (``DIGEST``).
 
 Each project's events are read in their workspace and as the project's owner, and only
@@ -37,14 +39,23 @@ from dataclasses import dataclass, field
 from itertools import chain, groupby
 from typing import TYPE_CHECKING, Protocol
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import workspace_scope
+from omnigent.db.envelope import (
+    EnvelopeCipherUnavailableError,
+    EnvelopeDecodeError,
+    EnvelopeWorkspaceError,
+)
 from omnigent.factory.asks import ASK_EVENT, needs_human
 from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
+from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
     effective_router,
     retired_identities,
+    reviewer_identities,
     reviewer_identity,
 )
 from omnigent.factory.mentions import mentioned_roles
@@ -67,6 +78,7 @@ from omnigent.factory.ticket_store import (
     NOTIFICATION_PENDING,
     NOTIFICATION_QUEUED,
     NOTIFICATION_SKIPPED,
+    PendingNotification,
     Ticket,
     TicketEvent,
 )
@@ -201,7 +213,7 @@ class FactoryNotifications:
         self._enabled = turn_end_enabled
         self._loop = asyncio.get_running_loop()
         self._stops = [
-            self._runtime.on_ticket_events(self.wake),
+            self._runtime.on_ticket_events(lambda _change: self.wake()),
             self._runtime.on_turn_end(lambda _end: self.wake(), enabled=turn_end_enabled),
         ]
         self._task = asyncio.create_task(self._run(), name="factory-notifications")
@@ -254,37 +266,82 @@ class FactoryNotifications:
         return True
 
     async def _project_events(
-        self, workspace_id: int, project_id: str, events: Sequence[TicketEvent]
+        self, workspace_id: int, project_id: str, events: Sequence[PendingNotification]
     ) -> bool:
-        with workspace_scope(workspace_id):
-            project = await asyncio.to_thread(self._runtime.project, project_id)
-            if project is None:
+        try:
+            with background_scope(workspace_id):
+                try:
+                    return await self._scoped_project_events(project_id, events)
+                except EnvelopeCipherUnavailableError:
+                    _logger.warning("Notification storage unavailable for project %s", project_id)
+                    return await self._expire_unopened(events)
+        except BackgroundScopeUnavailableError:
+            _logger.warning("Background principal unavailable in workspace %d", workspace_id)
+            with workspace_scope(workspace_id):
+                return await self._expire_unopened(events)
+
+    async def _expire_unopened(self, events: Sequence[PendingNotification]) -> bool:
+        again = False
+        for event in events:
+            if self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
+                await self._settle_all([event], NOTIFICATION_DIGEST)
+            else:
+                again = True
+        return again
+
+    async def _scoped_project_events(
+        self, project_id: str, events: Sequence[PendingNotification]
+    ) -> bool:
+        project = await asyncio.to_thread(self._runtime.project, project_id)
+        if project is None:
+            await self._settle_all(events, NOTIFICATION_SKIPPED)
+            return False
+        # The scope may read the owner's account, so build it off the event loop.
+        owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
+        with owner_scope:
+            if not await asyncio.to_thread(self._runtime.project_active, project):
                 await self._settle_all(events, NOTIFICATION_SKIPPED)
                 return False
-            # The scope may read the owner's account, so it's built off the event loop.
-            owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
-            with owner_scope:
-                if not await asyncio.to_thread(self._runtime.project_active, project):
-                    await self._settle_all(events, NOTIFICATION_SKIPPED)
-                    return False
-                again = False
-                for event in events:
-                    try:
-                        state = await self._event(project, event)
-                    except Exception:
-                        _logger.exception("Could not deliver ticket event %s", event.id)
-                        state = None
-                    if state is None and (
-                        self._clock() - event.created_at > PENDING_MAX_AGE_SECONDS
-                    ):
-                        state = NOTIFICATION_DIGEST
-                    if state is None:
-                        again = True
-                    else:
-                        await self._settle_all([event], state)
-                return again
+            try:
+                decoded = await asyncio.to_thread(
+                    self._runtime.tickets.notification_events, events
+                )
+            except SQLAlchemyError:
+                _logger.warning("Notification storage unavailable for project %s", project_id)
+                return await self._expire_unopened(events)
+            again = False
+            for event in events:
+                opened = decoded.get(event.id)
+                if opened is None:
+                    continue
+                if isinstance(opened, EnvelopeDecodeError):
+                    _logger.warning(
+                        "Unreadable ticket event %s in project %s", event.id, project_id
+                    )
+                    await self._settle_all([event], NOTIFICATION_SKIPPED)
+                    continue
+                try:
+                    state = await self._event(project, opened)
+                except EnvelopeWorkspaceError:
+                    raise
+                except EnvelopeCipherUnavailableError:
+                    _logger.warning("Notification storage unavailable for event %s", event.id)
+                    state = None
+                except EnvelopeDecodeError:
+                    _logger.warning("Unreadable notification context for event %s", event.id)
+                    state = None
+                except Exception:
+                    _logger.exception("Could not deliver ticket event %s", event.id)
+                    state = None
+                if state is None and self._clock() - event.created_at >= PENDING_MAX_AGE_SECONDS:
+                    state = NOTIFICATION_DIGEST
+                if state is None:
+                    again = True
+                else:
+                    await self._settle_all([event], state)
+            return again
 
-    async def _settle_all(self, events: Sequence[TicketEvent], state: int) -> None:
+    async def _settle_all(self, events: Sequence[PendingNotification], state: int) -> None:
         for event in events:
             self._candidate_cursors.pop((event.workspace_id, event.id), None)
             await asyncio.to_thread(
@@ -494,8 +551,8 @@ class FactoryNotifications:
         on it between the Reviewer and the worker."""
         settings = factory_settings(project.config)
         stage = review_stage(settings, project_stages(settings))
-        reviewer_id = reviewer_identity(settings)
-        if stage is None or reviewer_id is None:
+        reviewer_ids = reviewer_identities(settings)
+        if stage is None or not reviewer_ids:
             return NOTIFICATION_DIGEST
         changes = event.payload.get("changes")
         moved_to = changes.get("stage_id") if isinstance(changes, dict) else None
@@ -503,7 +560,7 @@ class FactoryNotifications:
         if not moved_in and (event.kind != "comment" or ticket.stage_id != stage.id):
             return NOTIFICATION_DIGEST
         reviewer = self._role_session(
-            project, self._runtime.identities.get_identity(project.id, reviewer_id)
+            project, self._runtime.identities.get_identity(project.id, reviewer_ids[0])
         )
         author = event.actor.session_id
         if reviewer is not None and author == reviewer.id and moved_in:
@@ -512,6 +569,11 @@ class FactoryNotifications:
             deliveries = [_Delivery(reviewer, review_turn(ticket, stage.name))] if reviewer else []
             return _Plan([deliveries], automatic="ticket_update")
         assert author is not None
+        # The other listed reviewers aren't workers. What they write isn't relayed to the
+        # first reviewer, just as the first reviewer's own comments aren't.
+        also_reviewing = self._reviewer_sessions(project, reviewer_ids[1:])
+        if author in also_reviewing:
+            return NOTIFICATION_DIGEST
         if not self._relay_allowed(event):
             return NOTIFICATION_DIGEST
         text = str(event.payload.get("text") or "")
@@ -526,7 +588,7 @@ class FactoryNotifications:
         router = self._role_session(
             project, roles.get(effective_router(settings, list(roles)) or "")
         )
-        excluded = {reviewer.id, router.id if router is not None else None}
+        excluded = {reviewer.id, router.id if router is not None else None, *also_reviewing}
         tiers = self._worker_tiers(
             project,
             ticket,
@@ -536,6 +598,17 @@ class FactoryNotifications:
             lambda session: _Delivery(session, turn),
         )
         return _Plan(tiers, relay=True)
+
+    def _reviewer_sessions(self, project: Project, identity_ids: Sequence[str]) -> set[str]:
+        """The live sessions of the listed reviewers *identity_ids*. Nothing is read when
+        there are none, as in a project with a single reviewer."""
+        if not identity_ids:
+            return set()
+        roles = self._roles(project)
+        sessions = [
+            self._role_session(project, roles.get(identity_id)) for identity_id in identity_ids
+        ]
+        return {session.id for session in sessions if session is not None}
 
     def _relay_allowed(self, event: TicketEvent) -> bool:
         now = self._clock()
