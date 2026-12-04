@@ -73,6 +73,9 @@ RUN pnpm --filter web run build
 FROM python:3.12-slim AS builder
 COPY sdks/ ./sdks/
 RUN uv export --frozen
+FROM python:3.12-slim AS host
+RUN pip install --no-cache-dir /build /build/sdks/python-client /build/sdks/ui \\
+ && ! grep -R --include='*.pth' -nE '/build(/|$)' /opt/venv
 """
 
 
@@ -114,6 +117,8 @@ def test_a2ui_pin_adds_the_extra_and_renderer(tmp_path: Path) -> None:
     text = dockerfile.read_text()
     assert "ARG VITE_OMNIGENT_HOST_ROUTING=false\nARG VITE_OMNIGENT_A2UI=false\nRUN pnpm" in text
     assert "COPY sdks/ ./sdks/\nCOPY integrations/a2ui/ ./integrations/a2ui/\n" in text
+    # The host's non-editable re-install (Landlock) must cover the package too.
+    assert "/build/sdks/ui /build/integrations/a2ui \\\n" in text
     # A second pass (or a Dockerfile that already has both) changes nothing.
     _run_a2ui_step(tmp_path)
     assert dockerfile.read_text() == text
@@ -146,3 +151,10 @@ def test_build_args_follow_the_a2ui_recipe() -> None:
     assert "OMNIGENT_EXTRAS=${{ steps.a2ui.outputs.server_extras }}" in server_args
     assert "VITE_OMNIGENT_A2UI=${{ steps.a2ui.outputs.enabled }}" in server_args
     assert "OMNIGENT_HOST_EXTRAS=${{ steps.a2ui.outputs.host_extras }}" in host_args
+
+
+def test_a2ui_recipe_fails_loudly_without_the_host_reinstall(tmp_path: Path) -> None:
+    _source(tmp_path, a2ui=True, dockerfile=_DOCKERFILE.split("FROM python:3.12-slim AS host")[0])
+    result, _ = _run_a2ui_step(tmp_path)
+    assert result.returncode != 0
+    assert "pip install --no-cache-dir /build" in result.stdout + result.stderr

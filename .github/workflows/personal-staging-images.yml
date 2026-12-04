@@ -80,6 +80,14 @@ jobs:
           text = add_after(
               text, "integrations/a2ui", "COPY sdks/ ./sdks/", "COPY integrations/a2ui/ ./integrations/a2ui/"
           )
+          # The host re-installs its editable packages without -e (Landlock denies /build
+          # at runtime) and then fails on any .pth still pointing there, so the A2UI
+          # package joins that re-install.
+          reinstall = "RUN pip install --no-cache-dir /build /build/sdks/python-client /build/sdks/ui"
+          if "/build/integrations/a2ui" not in text:
+              if text.count(reinstall + " ") != 1:
+                  raise SystemExit(f"::error::A2UI recipe: expected exactly one {reinstall!r} line in {path}")
+              text = text.replace(reinstall + " ", f"{reinstall} /build/integrations/a2ui ", 1)
           path.write_text(text)
           PY
             server_extras+=",a2ui"
