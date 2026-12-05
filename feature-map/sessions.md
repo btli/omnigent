@@ -64,11 +64,8 @@ the header menu), and each place is a separate entry point.
   marked, so a just-archived session leads the list; Find a session by name
   (⌘⌥S / Ctrl+Alt+S) lists active sessions only. Results show project and parent
   session breadcrumbs when available, including when the parent did not match
-  the search. Desktop and mobile search use the same context. With the tabs
-  sidebar on a desktop window, ⌘K's **Search in Sessions…** opens Go to File on
-  its **Sessions** tab, with or without an open session: the same search, with a
-  preview of the matching message beside the list; a failed search or page
-  shows with Retry. Ctrl-N and Ctrl-P step the palette's rows as the arrows do,
+  the search. Desktop and mobile search use the same context. Ctrl-N and Ctrl-P
+  step the palette's rows as the arrows do,
   in the Windows and Linux desktop app too: its menu's New Session accelerator
   yields Ctrl+N while the palette has focus (see `composer.md`'s new-session
   hotkey).
@@ -85,6 +82,10 @@ the header menu), and each place is a separate entry point.
   corners** still turns the floating off on a device). On touch devices, and for
   **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
   workspace API off, the picker says why the page won't show.
+  **Terminal theme colors** (`terminal_theme_colors`) gives terminal panes, split
+  panes and terminal-styled shell output the active theme's colors, custom themes
+  included, following theme changes without reconnecting; Off keeps the fixed
+  terminal palette.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
@@ -175,7 +176,12 @@ the header menu), and each place is a separate entry point.
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
-  tickets. Activity names each entry's role or person, says what changed, tags
+  tickets. **Edit title**, **Edit description** and **Add description** enter the
+  chosen field; **Save** keeps refused input for retry. Press **Escape** or choose
+  **Cancel** to discard inline edits and keep the comment draft. Inline edits
+  resume after closing/reopening the ticket,
+  and a pending save stays disabled through a remount. Expansion preserves input
+  and focus. Activity names each entry's role or person, says what changed, tags
   final and work updates, renders comments as Markdown with **Show more** for
   long ones, and folds runs of agent notes until opened or linked to. The comment
   box suggests the project's roles after "@" (a mention sends the comment to that
@@ -219,8 +225,24 @@ the header menu), and each place is a separate entry point.
   Managers, the owner included, also get **Share** to list, grant and revoke
   Viewer, Editor and Manager access; the server refuses levels its sharing mode
   disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
+  **Files**, immediately after **Team** (`?view=files`), opens a closable panel
+  beside the board, with a loaded-file count, Upload, New folder and folder
+  navigation. Narrow screens cover the board while keeping it mounted; closing
+  Files restores the same board context. Ticket detail
+  lists its attachment history, including unavailable deleted files. Viewers
+  preview raster images, PDFs, Markdown and text or download files; Editors
+  upload, move, delete and review them. HTML and SVG offer download only.
+  Markdown uses hardened Factory prose: remote images are blocked and raw HTML
+  stays text.
+  Older ticket servers without file routes keep usable tickets and show a
+  Files-unavailable state; Factory-off links show no files or attachments
+  and make no Factory requests (`web/src/projectHome/ProjectFilesView.test.tsx`).
 - `factory-ticket-pull-requests`: a ticket lists the pull requests its comments
-  and edits added as outputs. Each stays a link and, once GitHub answers as the
+  and edits added as outputs. Editors can choose **Attach PR** in this section's
+  header, even when it is empty, enter a URL, then **Attach** or **Cancel**.
+  Enter attaches the PR; comment drafts and posting stay independent. A failed
+  attachment keeps its URL, including after reopening. PR activity entries open
+  readable repository/number links. Each PR stays a link and, once GitHub answers as the
   viewer's connected account or publicly, shows Draft, Open, Closed or Merged,
   plus merge conflicts and CI while open. Without a status the link stays
   plain; older servers show no section
@@ -331,6 +353,9 @@ the header menu), and each place is a separate entry point.
   Closing the dialog mid-clone keeps the clone running: a toast reports it
   (with **Open** on success), and reopening the dialog shows it again.
   Dismissing that toast stops tracking the clone, so a new one can start.
+  A fork bound to another host or directory than its source tells its native
+  agent at launch that the source's uncommitted and local-only files stayed
+  behind, so it doesn't debug their absence.
 - `fork-custom-agent`: switch to one of your custom agents (installed, imported,
   or discovered from an existing session), as well as to a built-in agent; the
   fork uses the chosen agent.
@@ -601,7 +626,9 @@ the header menu), and each place is a separate entry point.
   in the description open in the Lead's session when the viewer can read it.
   Under **Pull requests**, each linked PR opens on its code host and shows its
   Draft, Open, Closed or Merged state with conflict and CI pills once GitHub
-  answers; **Show older pull requests** loads earlier links.
+  answers; **Show older pull requests** loads earlier links. Editors choose
+  **Attach PR** in this section (also available when it is empty), enter the pull
+  request URL, then choose **Attach** to save it or **Cancel** to discard the URL.
   Choose **Expand** for more room, then **Restore** to return to the side panel;
   unsaved title, description and comment drafts survive both actions. Expanded
   panels at least 900 px wide show properties in a separately scrolling column;
@@ -622,6 +649,13 @@ the header menu), and each place is a separate entry point.
   to the ungrouped stage columns; the Owner-grouped view keeps its stage grid.
   Managers, the owner included, choose **Share** beside **Team** in the board
   header to see who has access and grant, change or remove it.
+  Choose **Files** to create folders, upload and open a document, download it,
+  move it by folder path, or confirm permanent deletion. Select text or PDF
+  text to comment; resolve, reopen or reply beside the preview. Removing a
+  folder placeholder keeps its files and returns to its parent. Tickets and
+  the new-session composer opened from Files return to that folder on close;
+  choosing **Files** dismisses the composer. Ticket attachments use the same
+  preview and retain an unavailable history row after their file is deleted.
   On desktop personal project boards, dismiss the
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the
@@ -1335,6 +1369,10 @@ feature overrides cannot enable unavailable ticket routes.
   `web/src/shell/FeatureFlagsPicker.test.tsx`, `web/src/shell/CommandPalette.test.tsx`,
   and `web/src/shell/ChatHeader.test.tsx`; storage and server gating are covered
   in `web/src/lib/uiFeatureOverrides.test.ts` and `tests/server/test_ui_feature_overrides.py`.
+  **Terminal theme colors**, on and off:
+  `tests/e2e_ui/sessions/test_terminal_theme.py` (`test_terminal_follows_a_custom_theme_and_changes_with_it`,
+  `test_terminal_keeps_its_fixed_colors_with_terminal_theme_colors_off`), with unit coverage in
+  `web/src/components/theme/useTerminalIsDark.test.ts` and `web/src/lib/terminalPalette.test.ts`.
   Manually: enable the preview from the old palette, choose an override in
   QuickPick, then use the amber header flag to restore Automatic. Each changed
   choice reloads; selecting the current choice returns without reloading.
