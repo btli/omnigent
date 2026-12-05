@@ -1181,6 +1181,59 @@ describe("buildBubbles — bubble grouping", () => {
     ]);
   });
 
+  it("retry block reaches the render item with its tool and error", () => {
+    const blocks: AnyBlock[] = [
+      {
+        type: "retry",
+        ctx: ctx({ itemId: null, responseId: "resp_retry" }),
+        source: "tool",
+        attempt: 2,
+        maxAttempts: 4,
+        delaySeconds: 1.5,
+        toolName: "web_search",
+        errorCode: "transient",
+        errorMessage: "rate limited",
+      },
+    ];
+
+    const asst = buildBubbles(blocks, null)[0] as Extract<Bubble, { kind: "assistant" }>;
+
+    expect(asst.items).toEqual([
+      {
+        kind: "retry",
+        itemId: null,
+        source: "tool",
+        attempt: 2,
+        maxAttempts: 4,
+        delaySeconds: 1.5,
+        toolName: "web_search",
+        errorCode: "transient",
+        errorMessage: "rate limited",
+      },
+    ]);
+  });
+
+  it("retry block without a tool or error leaves those render item fields absent", () => {
+    const blocks: AnyBlock[] = [
+      {
+        type: "retry",
+        ctx: ctx({ itemId: null, responseId: "resp_retry" }),
+        source: "llm",
+        attempt: 2,
+        maxAttempts: 3,
+        delaySeconds: 1,
+      },
+    ];
+
+    const asst = buildBubbles(blocks, null)[0] as Extract<Bubble, { kind: "assistant" }>;
+
+    expect(asst.items).toHaveLength(1);
+    expect(asst.items[0]).toMatchObject({ kind: "retry", source: "llm", attempt: 2 });
+    expect(asst.items[0]).not.toHaveProperty("toolName");
+    expect(asst.items[0]).not.toHaveProperty("errorCode");
+    expect(asst.items[0]).not.toHaveProperty("errorMessage");
+  });
+
   it("error block level reaches the render item", () => {
     const blocks: AnyBlock[] = [
       {
@@ -3923,6 +3976,24 @@ describe("bubblesEqual — React.memo comparator", () => {
     expect(bubblesEqual(alice, bob)).toBe(false);
     expect(bubblesEqual(none, alice)).toBe(false);
     expect(bubblesEqual(alice, alice)).toBe(true);
+  });
+
+  it("carries a user block's origin onto its bubble and compares it", () => {
+    // A /loop run's label is drawn from the bubble, so the origin must reach it
+    // and a change in it alone must repaint.
+    const content: MessageContentBlock[] = [{ type: "input_text", text: "check CI" }];
+    const block = (origin?: string): AnyBlock => ({
+      type: "user_message",
+      ctx: ctx({ itemId: "u1", responseId: "u1" }),
+      content,
+      ...(origin !== undefined ? { origin } : {}),
+    });
+    const [loop] = buildBubbles([block("loop")], null);
+    const [typed] = buildBubbles([block()], null);
+    expect(loop).toMatchObject({ kind: "user", origin: "loop" });
+    expect(typed).not.toHaveProperty("origin");
+    expect(bubblesEqual(loop!, typed!)).toBe(false);
+    expect(bubblesEqual(loop!, buildBubbles([block("loop")], null)[0]!)).toBe(true);
   });
 });
 
