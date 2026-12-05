@@ -1,7 +1,7 @@
 import type * as CapabilitiesModule from "@/lib/capabilities";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { FolderTreeIcon } from "lucide-react";
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -12,13 +12,22 @@ import { resetPanePaletteOwnerForTests } from "@/hooks/useTerminalPaneHotkeys";
 import { TERMINAL_SURFACE_ATTRIBUTE } from "@/lib/paneSurfaces";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 
-import { resetAppPanes, setAppPaneTabActions, setAppPaneTitle } from "./appPanes";
+import {
+  resetAppPanes,
+  setAppPaneTabActions,
+  setAppPaneTitle,
+  useAppPaneHosts,
+  useHiddenAppPanes,
+} from "./appPanes";
 import { ChatPaneBody } from "./ChatPaneBody";
+import { ChatPaneStrip } from "./ChatPaneStrip";
 import { useSplitBesideChat, useSplitOnScreen } from "./chatPaneToolbarHost";
 import { isPaneShellEnded, resetEndedPaneShellsForTests } from "./paneShellExit";
 import { readPaneSplit, resetPaneSplitsCache, updatePaneSplit } from "./paneSplitStore";
 import { SidebarTerminalPanes } from "./SidebarTerminalPanes";
 import { SplitPanesMainView, type SplitPanesMainViewProps } from "./SplitPanesMainView";
+import { unzoomPane, zoomFocusedPane } from "./terminalPaneZoom";
+import { mainSplitTarget } from "./terminalSplitTarget";
 import type { TerminalPaneSurfaceProps } from "./TerminalPaneSurface";
 import {
   pendingTerminalFocus,
@@ -63,7 +72,8 @@ vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => false
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: () => ({}) }));
 vi.mock("@/lib/capabilities", async (importOriginal) => ({
   ...(await importOriginal<typeof CapabilitiesModule>()),
-  isFeatureEnabled: () => listed.splitsAllowed,
+  // Spaces keep the classic sidebar instead of these panes.
+  isFeatureEnabled: (_info: unknown, key: string) => key !== "spaces" && listed.splitsAllowed,
 }));
 // The Terminal view stands in for every state with nothing to show as panes.
 vi.mock("./MainTerminalView", () => ({
@@ -301,6 +311,49 @@ describe("SplitPanesMainView", () => {
     expect(toggleHosts()).toHaveLength(1);
   });
 
+  it("with floating panes, keeps one toolbar row on a lone pane once its split closes", async () => {
+    const conversationId = nextConversation();
+    // AppShell shows the chat card's own row only while no split is on screen.
+    function Shell() {
+      const splitOnScreen = useSplitOnScreen(conversationId);
+      return (
+        <>
+          {!splitOnScreen && <ChatPaneStrip conversationId={conversationId} overChat={false} />}
+          <View conversationId={conversationId} cards />
+        </>
+      );
+    }
+    const chatRowShown = () => {
+      const row = document.querySelector<HTMLElement>("[data-chat-pane-strip]");
+      return row !== null && !row.hidden;
+    };
+    const toggleHosts = () => document.querySelectorAll("[data-pane-strip-view-toggle-host]");
+    updatePaneSplit(conversationId, () => SIDE_BY_SIDE);
+    render(<Shell />);
+    expect(await screen.findByTestId(`terminal-${SHELL_ID}`)).toBeInTheDocument();
+    expect(chatRowShown()).toBe(false);
+    expect(toggleHosts()).toHaveLength(1);
+
+    act(() => {
+      updatePaneSplit(conversationId, () => ({ layout: AGENT, focusedKey: AGENT }));
+    });
+    // The chat row mounts again, after the agent's row already holds the switch.
+    await waitFor(() => expect(document.querySelector("[data-chat-pane-strip]")).not.toBeNull());
+    expect(chatRowShown()).toBe(false);
+    expect(toggleHosts()).toHaveLength(1);
+  });
+
+  it("with floating panes, puts the switch in a lone pane's row in Terminal, not in Chat", async () => {
+    const conversationId = nextConversation();
+    const toggleHosts = () => document.querySelectorAll("[data-pane-strip-view-toggle-host]");
+    const { rerender } = render(<View conversationId={conversationId} cards />);
+    expect(await screen.findByTestId(`terminal-${AGENT_ID}`)).toBeInTheDocument();
+    // The chat card's own row gives the switch up, so the card has one toolbar.
+    expect(toggleHosts()).toHaveLength(1);
+    rerender(<View conversationId={conversationId} cards chatShown visible={false} />);
+    expect(toggleHosts()).toHaveLength(0);
+  });
+
   it("keeps a saved split up while the list briefly lacks the agent's terminal", async () => {
     const conversationId = nextConversation();
     updatePaneSplit(conversationId, () => SIDE_BY_SIDE);
@@ -474,6 +527,48 @@ describe("SplitPanesMainView", () => {
     await screen.findByTestId(`terminal-${AGENT_ID}`);
     expect(document.querySelector('[data-app-pane-host="files"]')).not.toBeNull();
     expect(document.querySelector('[data-pane-strip="app:files"]')?.textContent).toContain("Files");
+  });
+
+  it("takes a workspace tab's pane off screen behind a maximized pane and with the view, and back", async () => {
+    const conversationId = nextConversation();
+    setAppPaneTabActions(conversationId, { close: vi.fn(), moveToSidebar: vi.fn() });
+    updatePaneSplit(conversationId, () => ({
+      layout: { axis: "columns", ratio: 0.5, children: [AGENT, "app:files"] },
+      focusedKey: AGENT,
+    }));
+    let hosts: ReadonlyMap<string, HTMLElement> = new Map();
+    let hidden: ReadonlyMap<string, true> = new Map();
+    function Panes() {
+      hosts = useAppPaneHosts(conversationId);
+      hidden = useHiddenAppPanes(conversationId);
+      return null;
+    }
+    const view = (visible: boolean) => (
+      <>
+        <Panes />
+        <View conversationId={conversationId} visible={visible} />
+      </>
+    );
+    const { rerender } = render(view(true));
+    await screen.findByTestId(`terminal-${AGENT_ID}`);
+    expect(hosts.has("files")).toBe(true);
+    expect(hidden.has("files")).toBe(false);
+
+    // Behind the agent's maximized pane, the pane stays, marked hidden, so its tab goes inactive.
+    act(() => void zoomFocusedPane(mainSplitTarget(conversationId)));
+    expect(hosts.has("files")).toBe(true);
+    expect(hidden.has("files")).toBe(true);
+    act(() => unzoomPane(mainSplitTarget(conversationId)));
+    expect(hidden.has("files")).toBe(false);
+
+    // A hidden view, as while the window shows another session, shows no split: the pane goes,
+    // and its tab with it, until the view shows again.
+    rerender(view(false));
+    expect(hosts.has("files")).toBe(false);
+    expect(document.querySelector('[data-app-pane-host="files"]')).toBeNull();
+    rerender(view(true));
+    expect(hosts.has("files")).toBe(true);
+    expect(hidden.has("files")).toBe(false);
   });
 
   it("renders the web chat as the agent's pane while the session shows Chat beside a split", async () => {

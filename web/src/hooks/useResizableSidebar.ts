@@ -18,12 +18,16 @@ import {
 import { useInputCapabilities } from "@/hooks/useInputCapabilities";
 import { useResizeDrag } from "@/hooks/useResizeDrag";
 import { isDesktopLayout, subscribeMobileViewport } from "@/hooks/useIsMobileViewport";
+import { SWIPE_SETTLE_FRACTION } from "./useSidebarSwipeToClose";
 
 // The default gives conversation titles room before truncating. The floor keeps
 // controls usable; the viewport-relative ceiling preserves the main content.
 const DEFAULT_WIDTH_PX = 320;
 const MIN_WIDTH_PX = 220;
 const MAX_WIDTH_RATIO = 0.5;
+// Dragging the edge this far below the floor collapses a sidebar that allows it,
+// matching how far a close swipe has to travel.
+const COLLAPSE_BELOW_PX = MIN_WIDTH_PX * (1 - SWIPE_SETTLE_FRACTION);
 const PAINTED_STRIP_PX = 4; // must match the handle's `w-1` class
 const COARSE_GUTTER_PX = 8;
 const FINE_GUTTER_PX = 6;
@@ -75,14 +79,24 @@ export function resetSidebarWidthStoreForTesting(): void {
  * resize so the sidebar can't overflow a shrunken window.
  *
  * Returns the current pixel width and handle props to spread onto the resize
- * handle element. Desktop-only — callers should not render the handle on
- * mobile (where the sidebar is a full-screen overlay).
+ * handle element. Pointer events drive the drag, so mouse, pen and touch all
+ * resize. Callers render the handle on desktop and beside a docked mobile
+ * sidebar, not on the phone overlay drawer.
+ *
+ * With `onCollapse`, the drag may continue below the minimum width: the live
+ * width follows the pointer, and releasing far enough below the floor calls
+ * `onCollapse` and keeps the width the drag started from.
  */
-export function useResizableSidebar() {
+export function useResizableSidebar({ onCollapse }: { onCollapse?: () => void } = {}) {
   const { anyCoarse } = useInputCapabilities();
   const raw = useResizableWidthSnapshot(widthStore);
   const width = clamp(raw ?? DEFAULT_WIDTH_PX);
   const [, bumpViewport] = useReducer((version: number) => version + 1, 0);
+  // Below the floor while dragging toward a collapse; null otherwise.
+  const [collapsingWidth, setCollapsingWidth] = useState<number | null>(null);
+  const collapsingWidthRef = useRef<number | null>(null);
+  const onCollapseRef = useRef(onCollapse);
+  onCollapseRef.current = onCollapse;
   // Mirrors the drag for rendering, so the open/close width animation can
   // stay off while the user drags the edge.
   const [resizing, setResizing] = useState(false);
@@ -100,6 +114,8 @@ export function useResizableSidebar() {
   }, []);
 
   const dragDirection = useRef<"ltr" | "rtl">("ltr");
+  // Ends the drag as a release; set from useResizeDrag below.
+  const commitResizeDragRef = useRef<() => void>(() => {});
   const resizeDrag = useResizeDrag({
     onStart: useCallback((event: React.PointerEvent<HTMLElement>) => {
       widthStore.beginDrag();
@@ -109,19 +125,43 @@ export function useResizableSidebar() {
     }, []),
     onCancel: useCallback(() => {
       setResizing(false);
+      // A cancelled pointer, lost capture (the handle went away) or a blurred
+      // window never collapses the sidebar.
+      collapsingWidthRef.current = null;
+      setCollapsingWidth(null);
       widthStore.rollbackDrag();
     }, []),
     onCommit: useCallback(() => {
       setResizing(false);
+      const collapseAt = collapsingWidthRef.current;
+      collapsingWidthRef.current = null;
+      setCollapsingWidth(null);
+      if (collapseAt !== null && collapseAt <= COLLAPSE_BELOW_PX) {
+        // Reopening restores the width the user had, not the floor.
+        widthStore.rollbackDrag();
+        onCollapseRef.current?.();
+      }
       widthStore.persist();
     }, []),
     onMove: useCallback((e: React.PointerEvent<HTMLElement>) => {
+      // A mouse released where no pointerup reaches the page ends the drag.
+      if ((e.buttons & 1) === 0) {
+        commitResizeDragRef.current();
+        return;
+      }
       const inlineStartDistance =
         dragDirection.current === "rtl" ? window.innerWidth - e.clientX : e.clientX;
       widthStore.set(clamp(inlineStartDistance));
+      const below =
+        onCollapseRef.current && inlineStartDistance < MIN_WIDTH_PX
+          ? Math.max(0, inlineStartDistance)
+          : null;
+      collapsingWidthRef.current = below;
+      setCollapsingWidth(below);
     }, []),
     observeHandleRemoval: true,
   });
+  commitResizeDragRef.current = resizeDrag.commitDrag;
 
   // Cancel when the md breakpoint flips mid-drag: the handle hides but pointer
   // capture persists, so a later release would persist an unintended width.
@@ -144,8 +184,8 @@ export function useResizableSidebar() {
   );
 
   return {
-    /** Current sidebar width in px (already viewport-clamped). */
-    width,
+    /** Current sidebar width in px: viewport-clamped, or below the floor mid-collapse. */
+    width: collapsingWidth ?? width,
     /** True while the user drags the resize handle. */
     resizing,
     handleProps: {
