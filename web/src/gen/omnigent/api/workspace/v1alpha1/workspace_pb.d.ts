@@ -379,7 +379,7 @@ export declare type SearchFilesRequest = Message<"omnigent.api.workspace.v1alpha
   exclude: string[];
 
   /**
-   * Also search files Git ignores.
+   * Also search files Git ignores. Only with FILE_SEARCH_SOURCE_WORKING_TREE.
    *
    * @generated from field: bool include_git_ignored = 7;
    */
@@ -400,11 +400,17 @@ export declare type SearchFilesRequest = Message<"omnigent.api.workspace.v1alpha
 
   /**
    * Look for untracked files again now, even if a search just did. Send it
-   * once, for the user's retry, not on follow-up requests.
+   * once, for the user's retry, not on follow-up requests. Only with
+   * FILE_SEARCH_SOURCE_WORKING_TREE.
    *
    * @generated from field: bool retry_untracked = 10;
    */
   retryUntracked: boolean;
+
+  /**
+   * @generated from field: omnigent.api.workspace.v1alpha1.FileSearchSource source = 11;
+   */
+  source: FileSearchSource;
 };
 
 /**
@@ -487,12 +493,21 @@ export declare type SearchFilesResponse = Message<"omnigent.api.workspace.v1alph
   refreshing: boolean;
 
   /**
-   * Untracked files couldn't be listed, so new files not yet in Git may be
-   * missing. Ask again with `retry_untracked`.
+   * Untracked files were left out: FILE_SEARCH_SOURCE_GIT_INDEX was used, or
+   * they couldn't be listed. New files not yet in Git may be missing; ask
+   * again with FILE_SEARCH_SOURCE_WORKING_TREE and `retry_untracked`.
    *
    * @generated from field: bool untracked_unavailable = 6;
    */
   untrackedUnavailable: boolean;
+
+  /**
+   * The list the host searched. FILE_SEARCH_SOURCE_WORKING_TREE outside a
+   * repository, where it walks the disk. Unset from a host that predates it.
+   *
+   * @generated from field: omnigent.api.workspace.v1alpha1.FileSearchSource source = 7;
+   */
+  source: FileSearchSource;
 };
 
 /**
@@ -832,6 +847,16 @@ export declare type WorkingCopyBase = Message<"omnigent.api.workspace.v1alpha1.W
    * @generated from field: bool head_is_working_copy = 10;
    */
   headIsWorkingCopy: boolean;
+
+  /**
+   * For a working-copy comparison on a host with the feature
+   * "comparison.working_copy_snapshot": the snapshot the changes were listed
+   * from. Its files' contents come from `ChangedFile.committed` blobs, read
+   * with ReadBaseFile at `snapshot.commit`; the working tree isn't read.
+   *
+   * @generated from field: omnigent.api.workspace.v1alpha1.WorkingCopySnapshot snapshot = 11;
+   */
+  snapshot?: WorkingCopySnapshot | undefined;
 };
 
 /**
@@ -839,6 +864,51 @@ export declare type WorkingCopyBase = Message<"omnigent.api.workspace.v1alpha1.W
  * Use `create(WorkingCopyBaseSchema)` to create a new message.
  */
 export declare const WorkingCopyBaseSchema: GenMessage<WorkingCopyBase>;
+
+/**
+ * The working copy captured as a commit in the host's private store: HEAD's
+ * child holding the uncommitted work, untracked files included. Captured in
+ * the background; a request never waits for one.
+ *
+ * @generated from message omnigent.api.workspace.v1alpha1.WorkingCopySnapshot
+ */
+export declare type WorkingCopySnapshot = Message<"omnigent.api.workspace.v1alpha1.WorkingCopySnapshot"> & {
+  /**
+   * The snapshot commit. Empty when the working copy has no uncommitted
+   * changes, or before the first capture finishes; the changes listed are
+   * then the committed ones alone.
+   *
+   * @generated from field: string commit = 1;
+   */
+  commit: string;
+
+  /**
+   * When the snapshot was captured, as Unix seconds; 0 before the first one.
+   *
+   * @generated from field: int64 captured_at_unix = 2;
+   */
+  capturedAtUnix: bigint;
+
+  /**
+   * A capture is running, so a newer snapshot will follow.
+   *
+   * @generated from field: bool capturing = 3;
+   */
+  capturing: boolean;
+
+  /**
+   * Changed or untracked files left out of the snapshot by its size limits.
+   *
+   * @generated from field: uint32 skipped_files = 4;
+   */
+  skippedFiles: number;
+};
+
+/**
+ * Describes the message omnigent.api.workspace.v1alpha1.WorkingCopySnapshot.
+ * Use `create(WorkingCopySnapshotSchema)` to create a new message.
+ */
+export declare const WorkingCopySnapshotSchema: GenMessage<WorkingCopySnapshot>;
 
 /**
  * @generated from message omnigent.api.workspace.v1alpha1.ResolveWorkingCopyBaseRequest
@@ -1047,6 +1117,25 @@ export declare type ListWorkingCopyChangesRequest = Message<"omnigent.api.worksp
    * @generated from field: string repository = 2;
    */
   repository: string;
+
+  /**
+   * For a comparison whose head is the working copy, list it from the host's
+   * latest snapshot of the working copy instead of the working tree: the head
+   * side of each file is then a blob of `base.snapshot.commit`, read with
+   * ReadBaseFile. Without it the working tree is listed, as before. Feature
+   * "comparison.working_copy_snapshot"; a host without it ignores the field.
+   *
+   * @generated from field: bool from_snapshot = 3;
+   */
+  fromSnapshot: boolean;
+
+  /**
+   * With `from_snapshot`: how to answer when the snapshot holds an untracked
+   * repository under the folder.
+   *
+   * @generated from field: omnigent.api.workspace.v1alpha1.NestedRepositoryHandling nested_repositories = 4;
+   */
+  nestedRepositories: NestedRepositoryHandling;
 };
 
 /**
@@ -1288,6 +1377,14 @@ export declare type ListBranchCommitsRequest = Message<"omnigent.api.workspace.v
    * @generated from field: string repository = 3;
    */
   repository: string;
+
+  /**
+   * Also describe the working copy's snapshot in `working_copy`, capturing it
+   * when one is due. Feature "comparison.working_copy_snapshot".
+   *
+   * @generated from field: bool include_working_copy = 4;
+   */
+  includeWorkingCopy: boolean;
 };
 
 /**
@@ -1370,6 +1467,15 @@ export declare type ListBranchCommitsResponse = Message<"omnigent.api.workspace.
    * @generated from field: bool truncated = 3;
    */
   truncated: boolean;
+
+  /**
+   * The working copy's uncommitted changes as a commit above HEAD's, on a
+   * host with the feature "comparison.working_copy_snapshot". Listed only
+   * when the request has `include_working_copy` and its head is HEAD.
+   *
+   * @generated from field: omnigent.api.workspace.v1alpha1.WorkingCopySnapshot working_copy = 4;
+   */
+  workingCopy?: WorkingCopySnapshot | undefined;
 };
 
 /**
@@ -1903,8 +2009,9 @@ export declare type ListLabelsRequest = Message<"omnigent.api.workspace.v1alpha1
   prUrl: string;
 
   /**
-   * Labels whose name matches; unset lists the repository's labels.
-   * Not supported yet: setting this field returns INVALID_ARGUMENT.
+   * Labels whose name or description matches, best match first, at most 50;
+   * unset lists the repository's labels by name. Longer than 256 characters
+   * returns INVALID_ARGUMENT.
    *
    * @generated from field: string text = 2;
    */
@@ -3269,6 +3376,8 @@ export declare const PullRequestAutoMergeSchema: GenMessage<PullRequestAutoMerge
  */
 export declare type EnableAutoMergeRequest = Message<"omnigent.api.workspace.v1alpha1.EnableAutoMergeRequest"> & {
   /**
+   * 1 to 20 pull requests the session links, each named once.
+   *
    * @generated from field: repeated omnigent.api.workspace.v1alpha1.PullRequestAutoMerge pull_requests = 1;
    */
   pullRequests: PullRequestAutoMerge[];
@@ -3285,7 +3394,9 @@ export declare const EnableAutoMergeRequestSchema: GenMessage<EnableAutoMergeReq
  */
 export declare type EnableAutoMergeResponse = Message<"omnigent.api.workspace.v1alpha1.EnableAutoMergeResponse"> & {
   /**
-   * Each pull request's result, in request order.
+   * Each pull request's result, in request order: `enabled_at`, or an `error` with its
+   * `reason`, and `unconfirmed: true` when GitHub may have turned auto-merge on. The
+   * results stop at the first pull request whose head moved; the rest weren't sent.
    *
    * @generated from field: google.protobuf.Struct payload = 1;
    */
@@ -3672,6 +3783,38 @@ export declare type GetPullRequestStackResponse = Message<"omnigent.api.workspac
 export declare const GetPullRequestStackResponseSchema: GenMessage<GetPullRequestStackResponse>;
 
 /**
+ * @generated from message omnigent.api.workspace.v1alpha1.GetPullRequestNativeStackRequest
+ */
+export declare type GetPullRequestNativeStackRequest = Message<"omnigent.api.workspace.v1alpha1.GetPullRequestNativeStackRequest"> & {
+  /**
+   * @generated from field: string pr_url = 1;
+   */
+  prUrl: string;
+};
+
+/**
+ * Describes the message omnigent.api.workspace.v1alpha1.GetPullRequestNativeStackRequest.
+ * Use `create(GetPullRequestNativeStackRequestSchema)` to create a new message.
+ */
+export declare const GetPullRequestNativeStackRequestSchema: GenMessage<GetPullRequestNativeStackRequest>;
+
+/**
+ * @generated from message omnigent.api.workspace.v1alpha1.GetPullRequestNativeStackResponse
+ */
+export declare type GetPullRequestNativeStackResponse = Message<"omnigent.api.workspace.v1alpha1.GetPullRequestNativeStackResponse"> & {
+  /**
+   * @generated from field: google.protobuf.Struct payload = 1;
+   */
+  payload?: JsonObject | undefined;
+};
+
+/**
+ * Describes the message omnigent.api.workspace.v1alpha1.GetPullRequestNativeStackResponse.
+ * Use `create(GetPullRequestNativeStackResponseSchema)` to create a new message.
+ */
+export declare const GetPullRequestNativeStackResponseSchema: GenMessage<GetPullRequestNativeStackResponse>;
+
+/**
  * @generated from message omnigent.api.workspace.v1alpha1.ReadPullRequestImageRequest
  */
 export declare type ReadPullRequestImageRequest = Message<"omnigent.api.workspace.v1alpha1.ReadPullRequestImageRequest"> & {
@@ -3681,7 +3824,7 @@ export declare type ReadPullRequestImageRequest = Message<"omnigent.api.workspac
   prUrl: string;
 
   /**
-   * An image URL the pull request's description or comments link to.
+   * An attachment on the pull request's host: https://<host>/user-attachments/assets/<id>.
    *
    * @generated from field: string image_url = 2;
    */
@@ -3860,7 +4003,9 @@ export declare const ReadPullRequestImageResponseSchema: GenMessage<ReadPullRequ
  */
 export declare type PullRequestFailure = Message<"omnigent.api.workspace.v1alpha1.PullRequestFailure"> & {
   /**
-   * One of "comment_changed", "pull_request_changed" or "invalid_input".
+   * One of "comment_changed", "pull_request_changed", "invalid_input" or
+   * "read_only_code_host"; for an image read, one of "host_not_allowed", "too_large",
+   * "not_image" or "fetch_failed".
    *
    * @generated from field: string reason = 1;
    */
@@ -3961,6 +4106,45 @@ export enum FileSearchMode {
  * Describes the enum omnigent.api.workspace.v1alpha1.FileSearchMode.
  */
 export declare const FileSearchModeSchema: GenEnum<FileSearchMode>;
+
+/**
+ * Which list of files a SearchFiles request searches in a Git repository.
+ * Outside a repository the host walks the disk whichever is asked.
+ *
+ * @generated from enum omnigent.api.workspace.v1alpha1.FileSearchSource
+ */
+export enum FileSearchSource {
+  /**
+   * The default: FILE_SEARCH_SOURCE_GIT_INDEX.
+   *
+   * @generated from enum value: FILE_SEARCH_SOURCE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * Only the files in Git's index, as `git ls-files` lists them, without
+   * walking the disk, so a large checkout answers at once. Untracked and
+   * ignored files are left out and `untracked_unavailable` is set. Feature
+   * "search_files.git_index".
+   *
+   * @generated from enum value: FILE_SEARCH_SOURCE_GIT_INDEX = 1;
+   */
+  GIT_INDEX = 1,
+
+  /**
+   * Git's index plus the untracked files found by walking the disk, and
+   * ignored files too with `include_git_ignored`. Feature
+   * "search_files.working_tree".
+   *
+   * @generated from enum value: FILE_SEARCH_SOURCE_WORKING_TREE = 2;
+   */
+  WORKING_TREE = 2,
+}
+
+/**
+ * Describes the enum omnigent.api.workspace.v1alpha1.FileSearchSource.
+ */
+export declare const FileSearchSourceSchema: GenEnum<FileSearchSource>;
 
 /**
  * @generated from enum omnigent.api.workspace.v1alpha1.SearchOrder
@@ -4270,6 +4454,40 @@ export enum ChangedFileProblem {
  * Describes the enum omnigent.api.workspace.v1alpha1.ChangedFileProblem.
  */
 export declare const ChangedFileProblemSchema: GenEnum<ChangedFileProblem>;
+
+/**
+ * How a snapshot listing answers for an untracked repository under the folder.
+ *
+ * @generated from enum omnigent.api.workspace.v1alpha1.NestedRepositoryHandling
+ */
+export enum NestedRepositoryHandling {
+  /**
+   * As NESTED_REPOSITORY_HANDLING_AS_GITLINK.
+   *
+   * @generated from enum value: NESTED_REPOSITORY_HANDLING_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * List the snapshot, with the repository as one changed entry.
+   *
+   * @generated from enum value: NESTED_REPOSITORY_HANDLING_AS_GITLINK = 1;
+   */
+  AS_GITLINK = 1,
+
+  /**
+   * Answer MULTIPLE_REPOSITORIES, as the working-tree listing does, for a
+   * client that lists such a workspace another way.
+   *
+   * @generated from enum value: NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES = 2;
+   */
+  AS_MULTIPLE_REPOSITORIES = 2,
+}
+
+/**
+ * Describes the enum omnigent.api.workspace.v1alpha1.NestedRepositoryHandling.
+ */
+export declare const NestedRepositoryHandlingSchema: GenEnum<NestedRepositoryHandling>;
 
 /**
  * @generated from enum omnigent.api.workspace.v1alpha1.RepositoryContextProblem
@@ -4885,6 +5103,16 @@ export declare const WorkspaceService: GenService<{
     output: typeof GetPullRequestStackResponseSchema;
   },
   /**
+   * GitHub's own record of the stack this pull request is in, where its host has stacks.
+   *
+   * @generated from rpc omnigent.api.workspace.v1alpha1.WorkspaceService.GetPullRequestNativeStack
+   */
+  getPullRequestNativeStack: {
+    methodKind: "unary";
+    input: typeof GetPullRequestNativeStackRequestSchema;
+    output: typeof GetPullRequestNativeStackResponseSchema;
+  },
+  /**
    * The pull requests for a branch of the workspace's own repository.
    *
    * @generated from rpc omnigent.api.workspace.v1alpha1.WorkspaceService.ListBranchPullRequests
@@ -4915,7 +5143,11 @@ export declare const WorkspaceService: GenService<{
     output: typeof PreviewReviewerPingResponseSchema;
   },
   /**
-   * Streams an image the pull request links to: its metadata, then its bytes.
+   * Streams an attachment image on the pull request's host: its metadata, then its bytes.
+   * Only the session's owner may call it. A caller that leaves early may hold one of the
+   * host's four image reads for up to 30 seconds, or, while a DNS lookup stalls, until the
+   * system resolver gives up. A client may keep an image in memory, keyed by
+   * `(pr_url, image_url)`, for as long as the page that shows it stays open.
    *
    * @generated from rpc omnigent.api.workspace.v1alpha1.WorkspaceService.ReadPullRequestImage
    */

@@ -68,6 +68,7 @@ from tests._helpers.compat import (
     runner_executable,
     server_executable,
 )
+from tests._helpers.mock_llm import mock_llm_answers, mock_llm_url
 from tests._helpers.native_session import create_native_session
 from tests._helpers.operator_agents import operator_agent_store, post_operator_session
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
@@ -602,7 +603,6 @@ def mock_llm_server_url(
     if url := prepared_repro_environment()["OMNIGENT_REPRO_MODEL_URL"]:
         yield url
         return
-    mock_port = _find_free_port()
     mock_log = tmp_path_factory.mktemp("mock_llm_logs") / "mock_llm.log"
     log_handle = open(mock_log, "w")  # noqa: SIM115
 
@@ -610,24 +610,18 @@ def mock_llm_server_url(
         [
             sys.executable,
             str(_REPO_ROOT / "tests" / "server" / "integration" / "mock_llm_server.py"),
-            str(mock_port),
+            "0",
         ],
         env={**os.environ, "PYTHONPATH": str(_REPO_ROOT)},
         stdout=log_handle,
         stderr=subprocess.STDOUT,
     )
-    base_url = f"http://127.0.0.1:{mock_port}"
 
     # Wait for the mock server to be ready
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        try:
-            resp = httpx.get(f"{base_url}/stats", timeout=1.0)
-            if resp.status_code == 200:
-                break
-        except httpx.ConnectError:
-            # Expected while the mock server is still booting.
-            pass
+        if (base_url := mock_llm_url(mock_log)) and mock_llm_answers(base_url):
+            break
         time.sleep(0.1)
     else:
         proc.kill()
@@ -1148,6 +1142,11 @@ def live_server(
         compat_server_python() is None or meets_min_server_version(compat_version, "0.23.0")
     ):
         features = ",".join(filter(None, (features, "workflows")))
+    # Files sent to terminals are taken only by a server with the flag, new in 0.25.0.
+    if "terminal_file_upload" not in features and (
+        compat_server_python() is None or meets_min_server_version(compat_version, "0.25.0")
+    ):
+        features = ",".join(filter(None, (features, "terminal_file_upload")))
     env["OMNIGENT_FEATURES"] = features
     if "automations_v2" not in features and (
         compat_server_python() is None or meets_min_server_version(compat_version, "0.22.0")

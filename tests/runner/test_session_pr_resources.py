@@ -868,6 +868,124 @@ def _is_panel_view(args: list[str]) -> bool:
     return args[:2] == ["pr", "view"] and "statusCheckRollup" in args[-1]
 
 
+# What GitHub says the host's account may do with a conversation comment, or did there.
+_ACCOUNT_RIGHTS = ("can_react", "can_update", "can_delete", "viewer_did_author")
+
+
+def _comment_rights_gh(views: list[str]) -> Any:
+    """A ``gh`` whose selected PR has one conversation comment the host's account wrote."""
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        url = B if any("example/two" in arg for arg in args) else A
+        comment = {
+            "id": "IC_1",
+            "author": {"login": "amy"},
+            "body": "Looks good",
+            "createdAt": "2026-11-01T00:00:00Z",
+            "url": f"{url}#issuecomment-501",
+            "isMinimized": False,
+        }
+        if _is_panel_view(args):
+            views.append(url)
+            return 0, json.dumps({"number": 42, "url": url, "comments": [comment]}), ""
+        if "graphql" in args:
+            node = {
+                **comment,
+                "viewerCanReact": True,
+                "viewerCanUpdate": True,
+                "viewerCanDelete": True,
+                "viewerDidAuthor": True,
+                "reactionGroups": [
+                    {"content": "HEART", "viewerHasReacted": True, "reactors": {"totalCount": 1}}
+                ],
+            }
+            pull_request = {
+                "comments": {"nodes": [node]},
+                "timelineItems": {"nodes": [], "pageInfo": {"hasPreviousPage": False}},
+            }
+            return 0, json.dumps({"data": {"repository": {"pullRequest": pull_request}}}), ""
+        return 0, json.dumps({"title": "Listed"}), ""
+
+    return gh
+
+
+def _shows_account_rights(info: dict[str, Any]) -> bool:
+    """Whether any of the five account fields reach the caller; IDs and counts always do."""
+    (comment,) = info["pr"]["comments"]
+    assert comment["id"] == "IC_1"
+    assert comment["database_id"] == 501
+    assert [reaction["count"] for reaction in comment["reactions"]] == [1]
+    fields = [name for name in _ACCOUNT_RIGHTS if name in comment]
+    fields += [
+        "viewer_reacted" for reaction in comment["reactions"] if "viewer_reacted" in reaction
+    ]
+    assert fields in ([], [*_ACCOUNT_RIGHTS, "viewer_reacted"]), fields
+    return bool(fields)
+
+
+def test_a_panel_read_hands_out_the_accounts_rights_only_when_asked_whatever_it_cached(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One cached read serves both, so neither reader's ask decides what the other gets."""
+    views: list[str] = []
+    monkeypatch.setattr(github, "_gh", _comment_rights_gh(views))
+    SessionPrRegistry("session").update_titles({A: "Listed", B: "Selected"})
+    read = functools.partial(pr_resource.cached_pr_info, tracked, session_id="session")
+
+    # The owner reads first; a poll that didn't ask answers from that read without them.
+    assert _shows_account_rights(read(pr_url=B, account_rights=True))
+    assert not _shows_account_rights(read(pr_url=B, allow_cached=True))
+    # A read that didn't ask comes first; the owner's poll from it still gets them.
+    assert not _shows_account_rights(read(pr_url=A))
+    assert _shows_account_rights(read(pr_url=A, allow_cached=True, account_rights=True))
+    assert views == [B, A]
+
+
+def test_the_hosts_overview_reads_and_changes_hand_out_the_accounts_rights_only_when_asked(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(github, "_gh", _comment_rights_gh([]))
+    reader = WorkspaceReader(Path(tracked))
+    assert not _shows_account_rights(reader.github_info("session", B))
+    assert _shows_account_rights(reader.github_info("session", B, account_rights=True))
+    preference = functools.partial(
+        pr_resource.set_pr_preference, tracked, session_id="session", pr_url=B
+    )
+    assert not _shows_account_rights(preference())
+    assert _shows_account_rights(preference(account_rights=True))
+    assert not _shows_account_rights(
+        pr_resource.update_session_pr(tracked, "session", B, "attach")
+    )
+
+
+@pytest.mark.parametrize("transport", ["runner", "host"])
+@pytest.mark.parametrize("account_rights", [False, True], ids=["older-server", "owner-asks"])
+async def test_the_overview_reaches_its_caller_with_the_accounts_rights_only_when_asked(
+    tracked: str, monkeypatch: pytest.MonkeyPatch, transport: str, account_rights: bool
+) -> None:
+    monkeypatch.setattr(github, "_gh", _comment_rights_gh([]))
+    params: dict[str, Any] = {"pr_url": B}
+    if transport == "runner":
+        if account_rights:
+            params["account_rights"] = "true"
+        app = create_runner_app(runner_workspace=Path(tracked), server_client=NullServerClient())  # type: ignore[arg-type]
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://runner"
+        ) as client:
+            response = await client.get("/v1/sessions/session/resources/github", params=params)
+        assert response.status_code == 200, response.text
+        info = response.json()
+    else:
+        from omnigent.host.connect import HostProcess
+
+        if account_rights:
+            params["account_rights"] = True
+        info = HostProcess._dispatch_fs_op(
+            WorkspaceReader(Path(tracked)), "github_info", "session", params
+        )
+    assert _shows_account_rights(info) is account_rights
+
+
 def test_panel_polls_share_a_recent_read_and_refresh_an_older_one_in_the_background(
     tracked: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1561,6 +1679,113 @@ def test_manual_attach_and_exclusion(tracked: str, monkeypatch: pytest.MonkeyPat
     assert info["selected_pr_url"] == url
     github.update_session_pr(tracked, "session", url, "remove")
     assert url not in {entry.url for entry in SessionPrRegistry("session").list()}
+
+
+def test_an_association_attach_makes_only_the_access_check(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check's one read also carries the title and state, which the reply and cache keep."""
+    url = B.replace("42", "99")
+    calls: list[list[str]] = []
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        calls.append(args)
+        answer = {"number": 99, "url": url, "title": " Faster links ", "state": "OPEN"}
+        return 0, json.dumps(answer), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    reply = pr_resource.update_session_pr(tracked, "session", url, "attach", reply="association")
+    assert calls == [
+        [
+            "pr",
+            "view",
+            "99",
+            "-R",
+            "github.com/example/two",
+            "--json",
+            "number,url,title,state,isDraft",
+        ]
+    ]
+    assert reply["reply"] == "association"
+    assert reply["selected_pr_url"] == url
+    assert "pr" not in reply
+    listed = {entry["url"]: entry for entry in reply["prs"]}
+    assert set(listed) == {A, B, url}
+    assert (listed[url]["title"], listed[url]["state"], listed[url]["is_draft"]) == (
+        "Faster links",
+        "OPEN",
+        False,
+    )
+    # The panel's next read takes the title from the cache rather than asking gh again.
+    cached = {entry.url: entry for entry in SessionPrRegistry("session").list()}[url]
+    assert cached.title == "Faster links"
+    assert cached.title_checked_at > 0
+
+
+def test_an_association_attach_still_refuses_a_pr_the_host_cannot_read(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = B.replace("42", "99")
+    monkeypatch.setattr(github, "_gh", lambda *_args, **_kwargs: (1, "", "Not Found"))
+    with pytest.raises(ValueError, match="Cannot access this pull request"):
+        pr_resource.update_session_pr(tracked, "session", url, "attach", reply="association")
+    assert url not in {entry.url for entry in SessionPrRegistry("session").list()}
+
+
+def test_an_association_remove_never_calls_the_provider(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        github, "_gh", lambda *args, **_kwargs: pytest.fail(f"unexpected gh call {args}")
+    )
+    monkeypatch.setattr(github, "_git", lambda *args, **_kwargs: pytest.fail("unexpected git"))
+    reply = pr_resource.update_session_pr(tracked, "session", A, "remove", reply="association")
+    assert reply["reply"] == "association"
+    assert "selected_pr_url" not in reply
+    assert [entry["url"] for entry in reply["prs"]] == [B]
+    assert [entry.url for entry in SessionPrRegistry("session").list()] == [B]
+
+
+def test_an_unknown_reply_reads_the_whole_panel(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the one known value narrows the answer, so a typo can't skip a read silently."""
+    reads: list[str | None] = []
+    monkeypatch.setattr(
+        pr_resource,
+        "pr_info",
+        lambda _root, *, session_id=None, pr_url=None: reads.append(pr_url) or {"prs": []},
+    )
+    pr_resource.update_session_pr(tracked, "session", A, "remove", reply="associations")
+    assert reads == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["association", None])
+async def test_the_runner_route_passes_the_reply_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: str | None
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    received: list[str | None] = []
+
+    def update(_root: str, *, session_id: str, url: str, action: str, reply: str | None):
+        received.append(reply)
+        return {"prs": [], "session": session_id, "url": url, "action": action}
+
+    monkeypatch.setattr(pr_resource, "update_session_pr", update)
+    app = create_runner_app(
+        runner_workspace=tmp_path,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        response = await client.post(
+            "/v1/sessions/session/resources/github/prs",
+            json={"url": A, "action": "remove", **({"reply": reply} if reply else {})},
+        )
+    assert response.status_code == 200, response.text
+    assert received == [reply]
 
 
 def test_default_selection_matches_metadata_and_all_pages(
