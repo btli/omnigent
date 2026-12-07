@@ -84,6 +84,7 @@ class Feature(StrEnum):
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
+    A2UI = "a2ui"
 
 
 class FeatureIntent(StrEnum):
@@ -548,6 +549,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.A2UI,
+        description="Let agents render interactive A2UI surfaces in the transcript",
+        owner="server",
+        review_by_release="0.29.0",
     ),
 )
 
