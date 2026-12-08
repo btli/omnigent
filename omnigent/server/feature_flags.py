@@ -71,6 +71,7 @@ class Feature(StrEnum):
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
     SIDEBAR_SAVED_VIEWS = "sidebar_saved_views"
+    CHROME_BROWSER = "chrome_browser"
     FLOATING_PANES = "floating_panes"
     SPACES = "spaces"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
@@ -78,6 +79,7 @@ class Feature(StrEnum):
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
@@ -460,6 +462,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.28.0",
     ),
     FeatureDefinition(
+        feature=Feature.CHROME_BROWSER,
+        description="Show a Chrome running on the session's host live in the workspace",
+        owner="server",
+        review_by_release="0.28.0",
+    ),
+    FeatureDefinition(
         feature=Feature.FLOATING_PANES,
         description="Float the session's panes as rounded cards on the sidebar's color",
         owner="web",
@@ -501,6 +509,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Allow ticket ownership handoffs only after every writer sharing the database "
             "preserves independent owners; retain that writer floor during rollback"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_FORWARDED_TURN_CAPS,
+        description=(
+            "Cap Slack-forwarded Factory turns at Editor until their own end events. "
+            "Read for the whole deployment, with no user"
         ),
         owner="server",
         review_by_release="0.30.0",

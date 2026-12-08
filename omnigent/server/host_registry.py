@@ -43,6 +43,7 @@ from omnigent.harness_accounts import HarnessAccounts
 from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
     CAP_CODEX_SIDE_CHAT,
+    HostDiskStatusFrame,
     HostHelloFrame,
     HostMcpServersResultFrame,
     HostMcpToolsResultFrame,
@@ -239,6 +240,17 @@ def _fail_pending_harness_rpcs(conn: HostConnection) -> None:
         conn.pending_harness_login_starts,
         conn.pending_harness_login_cancels,
         conn.pending_harness_logouts,
+    ):
+        _fail_pending_inventory(pending, conn.host_id)
+
+
+def _fail_pending_chrome_profile_rpcs(conn: HostConnection) -> None:
+    """Wake Chrome browser setup and reset route waiters when their tunnel disappears."""
+    for pending in (
+        conn.pending_chrome_profile_setup_starts,
+        conn.pending_chrome_profile_setup_cancels,
+        conn.pending_chrome_profile_setup_statuses,
+        conn.pending_chrome_profile_resets,
     ):
         _fail_pending_inventory(pending, conn.host_id)
 
@@ -539,6 +551,8 @@ class HostConnection:
     # user machine reusing a managed host's id under ordinary login. Read by the
     # default-public policy so only genuine sandboxes count as managed.
     registered_with_managed_token: bool = False
+    disk_status: HostDiskStatusFrame | None = None
+    disk_checked_at: float | None = None
     recovery_task: asyncio.Task[None] | None = None
     pending_launches: dict[str, asyncio.Future[HostLaunchResult]] = field(
         default_factory=dict,
@@ -592,6 +606,18 @@ class HostConnection:
     )
     harness_logins: dict[str, HarnessLoginState] = field(default_factory=dict)
     active_harness_logins: dict[str, str] = field(default_factory=dict)
+    pending_chrome_profile_setup_starts: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_profile_setup_cancels: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_profile_setup_statuses: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_chrome_profile_resets: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
     inflight_installs: dict[str, asyncio.Task[dict[str, Any]]] = field(
         default_factory=dict,
     )
@@ -811,6 +837,7 @@ class HostRegistry:
                 _fail_pending_worktrees(old)
                 _fail_pending_clones(old)
                 _fail_pending_harness_rpcs(old)
+                _fail_pending_chrome_profile_rpcs(old)
             self._hosts[key] = conn
             if hello.interactive_shells is not None:
                 self._interactive_shells[host_id] = normalize_interactive_shells(
@@ -897,6 +924,7 @@ class HostRegistry:
         _fail_pending_worktrees(removed)
         _fail_pending_clones(removed)
         _fail_pending_harness_rpcs(removed)
+        _fail_pending_chrome_profile_rpcs(removed)
         return True
 
     def mark_frame_seen(self, conn: HostConnection) -> bool:
