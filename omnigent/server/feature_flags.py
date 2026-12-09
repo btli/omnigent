@@ -85,6 +85,9 @@ class Feature(StrEnum):
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
+    HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
+    SERVING_CAPACITY = "serving_capacity"
+    SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
 
 
 class FeatureIntent(StrEnum):
@@ -110,6 +113,39 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.HOST_SAVED_INPUT_SCAN,
+        description=(
+            "Turning this off pauses saved-input delivery through the host path, "
+            "including newly saved inputs, until it is turned back on"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.SERVING_CAPACITY,
+        description=(
+            "Share identical in-flight polling reads and let automations wait "
+            "for a reconnecting host"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SAVED_MESSAGE_DELIVERY,
+        description=(
+            "Use the newer saved-message delivery: bounded recovery, receipts, retries "
+            "and session-status handling"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
     FeatureDefinition(
         feature=Feature.CODEX_PLAN_AT_LAUNCH,
         description="Start Codex in Plan mode with host compatibility checks",
