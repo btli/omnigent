@@ -14,7 +14,7 @@ import re
 import tarfile
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
@@ -3054,6 +3054,16 @@ def create_app(
         )
         if push_service is not None:
             await push_service.start()
+        # Recover A2UI action deliveries a lost tool result or a failed post left behind.
+        stop_a2ui_background: Callable[[], Awaitable[None]] | None = None
+        a2ui = a2ui_integration.integration() if app_inst.state.a2ui_available() else None
+        if a2ui is not None:
+            stop_a2ui_background = a2ui.start_background(
+                app_inst,
+                conversation_store=conversation_store,
+                runner_router=runner_router,
+                agent_store=agent_store,
+            )
 
         from omnigent.runner.resource_registry import (
             SessionResourceRegistry,
@@ -3457,6 +3467,8 @@ def create_app(
             _uninstall_subagent_block_notifier()
             if push_service is not None:
                 await push_service.stop()
+            if stop_a2ui_background is not None:
+                await stop_a2ui_background()
             set_resource_registry(None)
             set_runner_ws_factory(None)
             set_runner_direct_attach_resolver(None)
