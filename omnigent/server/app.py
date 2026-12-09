@@ -6525,6 +6525,7 @@ def create_app(
                     if resolved_feature_flags.enabled(Feature.CHROME_BROWSER)
                     else None
                 ),
+                feature_flags=resolved_feature_flags,
             ),
             prefix="/v1",
             tags=["hosts"],
