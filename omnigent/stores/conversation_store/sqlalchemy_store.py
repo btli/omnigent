@@ -36,7 +36,6 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import QueryableAttribute, Session, load_only
 from sqlalchemy.orm.attributes import flag_modified
-from sqlalchemy.sql.selectable import Subquery
 
 from omnigent._wrapper_labels import UI_MODE_LABEL_KEY, WRAPPER_LABEL_KEY
 from omnigent.db.account_authority import AccountAuthority, require_active_account
@@ -752,6 +751,8 @@ def _fetch_labels(
     :returns: Mapping from label key to value (string-typed).
         Empty dict when no rows match.
     """
+    if keys == ():
+        return {}
     with query_name_scope("omnigent.conversation_store.select_conversation_labels"):
         statement = select(SqlConversationLabel.key, SqlConversationLabel.value).where(
             SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -1169,24 +1170,45 @@ def _remap_item_file_references(
     return changed
 
 
-def _ranked_latest_message_items(conversation_ids: list[str]) -> Subquery:
+def _latest_message_items_query(
+    conversation_ids: list[str], per_conversation_limit: int
+) -> Select[Any]:
     """
-    Build a ranked latest-message subquery for multiple conversations.
+    Build the newest-``per_conversation_limit`` message query for several conversations.
 
-    Selects only the columns :func:`_to_item` needs (plus ``conversation_id``
-    and ``position`` for grouping/ordering) and a per-conversation ``row_num``
-    so the caller can filter to the top-N rows without a join back to the base
-    table. Avoiding the join is critical: the primary key is
-    ``(workspace_id, conversation_id, id)``, so a join on ``id`` alone forces a
-    full table scan. The heavy ``search_text`` column is deliberately omitted —
-    the message-preview caller never reads it, and it roughly doubles the bytes
-    pulled per row on a chatty conversation.
+    Ranks only ``(conversation_id, position)``, which
+    ``ix_conversation_items_conv_type_position`` covers, so the window scan never
+    touches item payloads. It then joins the top-N keys back on
+    ``(workspace_id, conversation_id, position)`` to load the projected columns
+    for just those rows. The heavy ``search_text`` column is omitted because the
+    message-preview caller never reads it.
 
     :param conversation_ids: Conversation ids to fetch messages for,
         e.g. ``["conv_child1", "conv_child2"]``.
-    :returns: SQLAlchemy subquery with the projected item columns plus
-        per-conversation ``row_num``, newest message first.
+    :param per_conversation_limit: Maximum message rows per conversation, e.g. ``10``.
+    :returns: Select of the columns :func:`_to_item` needs, ordered by
+        conversation id and then newest message first.
     """
+    workspace_id = current_workspace_id()
+    message_type = encode_item_type("message")
+    ranked_positions = (
+        select(
+            SqlConversationItem.conversation_id,
+            SqlConversationItem.position,
+            func.row_number()
+            .over(
+                partition_by=SqlConversationItem.conversation_id,
+                order_by=desc(SqlConversationItem.position),
+            )
+            .label("row_num"),
+        )
+        .where(
+            SqlConversationItem.workspace_id == workspace_id,
+            SqlConversationItem.conversation_id.in_(conversation_ids),
+            SqlConversationItem.type == message_type,
+        )
+        .subquery("ranked_positions")
+    )
     return (
         select(
             SqlConversationItem.conversation_id,
@@ -1198,19 +1220,20 @@ def _ranked_latest_message_items(conversation_ids: list[str]) -> Subquery:
             SqlConversationItem.type,
             SqlConversationItem.data,
             SqlConversationItem.created_by,
-            func.row_number()
-            .over(
-                partition_by=SqlConversationItem.conversation_id,
-                order_by=desc(SqlConversationItem.position),
-            )
-            .label("row_num"),
+        )
+        .join(
+            ranked_positions,
+            and_(
+                SqlConversationItem.conversation_id == ranked_positions.c.conversation_id,
+                SqlConversationItem.position == ranked_positions.c.position,
+            ),
         )
         .where(
-            SqlConversationItem.workspace_id == current_workspace_id(),
-            SqlConversationItem.conversation_id.in_(conversation_ids),
-            SqlConversationItem.type == encode_item_type("message"),
+            ranked_positions.c.row_num <= per_conversation_limit,
+            SqlConversationItem.workspace_id == workspace_id,
+            SqlConversationItem.type == message_type,
         )
-        .subquery()
+        .order_by(SqlConversationItem.conversation_id, SqlConversationItem.position.desc())
     )
 
 
@@ -1697,7 +1720,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Fetch a conversation by its unique ID.
 
-        Issues three queries: the conversation row (which carries the agent
+        Issues up to three queries: the conversation row (which carries the agent
         binding + per-session override blob), the Omnigent-DB metadata row, and
         a label fetch on ``conversation_labels``. They run inside a
         :func:`shared_read_scope` so the whole read costs one pool checkout per
@@ -1708,6 +1731,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_id: Unique conversation identifier,
             e.g. ``"conv_abc123"``.
         :param label_keys: Exact label keys to load; ``None`` loads all labels.
+            An empty tuple skips the label query.
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
@@ -3550,6 +3574,55 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._conv_session_immediate, "transition_pending_input", write
         )
 
+    def replace_automatic_expiry(
+        self, conversation_id: str, *, expected: str | None, value: str | None
+    ) -> bool:
+        from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
+
+        def write(session: Session) -> bool:
+            self._lock_conversation(session, conversation_id)
+            label = session.get(
+                SqlConversationLabel,
+                (current_workspace_id(), conversation_id, EXPIRED_AUTOMATIC_LABEL),
+            )
+            if (label.value if label is not None else None) != expected:
+                return False
+            if value is not None and len(value) > LABEL_VALUE_MAX_LEN:
+                raise ValueError("Automatic update count exceeds label storage limit")
+            if value is None:
+                if label is not None:
+                    session.delete(label)
+            elif label is None:
+                session.add(
+                    SqlConversationLabel(
+                        workspace_id=current_workspace_id(),
+                        conversation_id=conversation_id,
+                        key=EXPIRED_AUTOMATIC_LABEL,
+                        value=value,
+                        updated_at=now_epoch(),
+                    )
+                )
+            else:
+                label.value = value
+                label.updated_at = now_epoch()
+            return True
+
+        return run_write_transaction(
+            self._conv_session_immediate, "replace_automatic_expiry", write
+        )
+
+    def get_automatic_expiry(self, conversation_id: str) -> str | None:
+        from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL
+
+        with self._conv_session("get_automatic_expiry") as session:
+            return session.scalar(
+                select(SqlConversationLabel.value).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key == EXPIRED_AUTOMATIC_LABEL,
+                )
+            )
+
     def get_item(self, conversation_id: str, item_id: str) -> ConversationItem | None:
         """
         Fetch one persisted item by id, or ``None`` when absent.
@@ -3745,9 +3818,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Return newest message items for multiple conversations.
 
-        Uses ``row_number() over (partition by conversation_id order by
-        position desc)`` so the database returns at most
-        ``per_conversation_limit`` message rows per conversation. This keeps
+        Ranks message positions per conversation on the covering index and
+        loads item payloads only for the newest ``per_conversation_limit``
+        rows of each conversation. This keeps
         child-session summary rendering to one query instead of an N+1
         ``list_items`` fan-out.
 
@@ -3764,11 +3837,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             return result
 
         with self._conv_session("list_latest_message_items_for_conversations") as session:
-            ranked = _ranked_latest_message_items(unique_ids)
             rows = session.execute(
-                select(ranked)
-                .where(ranked.c.row_num <= per_conversation_limit)
-                .order_by(ranked.c.conversation_id, ranked.c.position.desc())
+                _latest_message_items_query(unique_ids, per_conversation_limit)
             ).all()
             decoded = self._decode_item_data_batch([row.data for row in rows])
             for row, data_json in zip(rows, decoded, strict=True):
@@ -8511,27 +8581,41 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                 )
 
-        ap_result = run_write_transaction(
-            self._conv_session_immediate,
-            "delete_conversation_rows",
-            delete_ap,
-        )
-        if ap_result is None:
-            return False
-        subtree_ids, retained_tasks, deleted_labels = ap_result
-        # Batches that committed before a failure still notify their hooks.
-        deleted_conversations: list[DeletedConversation] = []
-        try:
-            cleanup_metadata(subtree_ids, retained_tasks, deleted_labels, deleted_conversations)
-            self._delete_session_journals(subtree_ids)
-        except SQLAlchemyError:
-            _logger.exception(
-                "Deleted conversation %s but failed to clean up its remaining rows",
-                conversation_id,
+        def delete_all() -> list[DeletedConversation] | None:
+            ap_result = run_write_transaction(
+                self._conv_session_immediate,
+                "delete_conversation_rows",
+                delete_ap,
             )
-        if deleted_conversations:
-            from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+            if ap_result is None:
+                return None
+            subtree_ids, retained_tasks, deleted_labels = ap_result
+            # Batches that committed before a failure still notify their hooks.
+            deleted_conversations: list[DeletedConversation] = []
+            try:
+                cleanup_metadata(
+                    subtree_ids, retained_tasks, deleted_labels, deleted_conversations
+                )
+                self._delete_session_journals(subtree_ids)
+            except SQLAlchemyError:
+                _logger.exception(
+                    "Deleted conversation %s but failed to clean up its remaining rows",
+                    conversation_id,
+                )
+            return deleted_conversations
 
+        from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+
+        # The transactions run in a worker so the event loop keeps serving other
+        # requests. A caller's cancellation cannot stop them part way: it is
+        # absorbed until the delete completes, the hooks below still run, and the
+        # caller gets the delete's result rather than CancelledError.
+        delete_task = asyncio.create_task(asyncio.to_thread(delete_all))
+        await await_cleanup_task(delete_task)
+        deleted_conversations = delete_task.result()
+        if deleted_conversations is None:
+            return False
+        if deleted_conversations:
             # Once deletion commits, cancellation cannot turn its result into a failure.
             await await_cleanup_task(
                 asyncio.create_task(
