@@ -99,6 +99,7 @@ class Feature(StrEnum):
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     HOST_STATS = "host_stats"
+    A2UI = "a2ui"
 
 
 class FeatureIntent(StrEnum):
@@ -701,6 +702,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.33.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.A2UI,
+        description="Let agents render interactive A2UI surfaces in the transcript",
+        owner="server",
+        review_by_release="0.29.0",
     ),
 )
 
