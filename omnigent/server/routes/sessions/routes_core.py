@@ -258,9 +258,9 @@ from omnigent.server.routes._sessions.orchestration import (
     _ensure_runner_session_initialized,
     _get_session_snapshot,
     _host_row_offline,
-    _is_native_terminal_session,
     _labels_for_viewer,
     _mark_session_moving,
+    _NativeTerminalCheck,
     _persist_external_conversation_item,
     _persist_model_change_note,
     _publish_runner_recovered_status,
@@ -484,14 +484,14 @@ def _list_page_without_side_chats(
     for _ in range(_SIDE_CHAT_PAGE_REREADS if allow_reread else 0):
         if not page.has_more or len(visible) >= limit:
             break
+        # The store returned fewer rows than it was asked for while reporting more,
+        # so it stopped at a bound of its own (a budgeted search). A wider read from
+        # the same cursor would only repeat it.
+        if len(page.data) < read_limit:
+            break
         # Room for exactly the side chats seen so far, so the wider read holds at
         # most ``limit`` visible rows unless rows changed in between.
         wider_limit = limit + len(page.data) - len(visible)
-        if wider_limit <= read_limit:
-            # A short page with ``has_more`` is not always side chats — a budgeted
-            # search can stop early — and a read at the same range only repeats
-            # the last one.
-            break
         wider = read_page(wider_limit)
         read_limit = wider_limit
         wider_visible = _without_side_chats(wider.data)
@@ -814,11 +814,14 @@ class _UnreturnedCreate:
 
     def persisted(
         self,
-        session_id: str,
+        session_id: str | None,
         runner_routing: Conversation | None,
         remove_worktree: Callable[[], Awaitable[None]] | None,
     ) -> None:
-        """Record the new session; from here on a failing create undoes it."""
+        """Record the new session, or only its worktree before the insert.
+
+        From here on a failing create undoes what is recorded.
+        """
         self.session_id = session_id
         self.runner_routing = (
             runner_routing
@@ -5249,11 +5252,12 @@ def register_core_routes(
             and not defer_side_settings
             and (model_override is not None or clear_model)
         )
+        native_terminal = _NativeTerminalCheck()
         wake_for_model_change = (
             live_model_change
             and conv is not None
             and conv.host_id is not None
-            and _is_native_terminal_session(conv)
+            and await native_terminal(conv)
         )
         if wake_for_model_change:
             assert conv is not None
@@ -5471,7 +5475,7 @@ def register_core_routes(
             # polly/debby also carry) — see _persist_model_change_note for the
             # full rationale. live_forward (== not silent) already excludes
             # bind-time auto-applies, so only an explicit /model lands a note.
-            if _is_native_terminal_session(updated):
+            if await native_terminal(updated):
                 # Neither a lost request nor a refusal confirms a model switch, but an
                 # unconfirmed Codex update may still apply; the next turn re-applies it.
                 unconfirmed = _model_forward is not None and _codex_update_unconfirmed(
@@ -6617,6 +6621,8 @@ def register_core_routes(
                 host_id=new_conv.host_id,
             )
 
+        # The response names the fork's harness, which reads the agent store.
+        fork_harness = await asyncio.to_thread(_resolve_harness, new_conv)
         # Bound the response like the GET-session snapshot: newest item page,
         # chronological. Clients navigate by the fork's id and hydrate the
         # transcript via the paged items endpoint, so returning the whole
@@ -6624,7 +6630,9 @@ def register_core_routes(
         # source size.
         if continue_source:
             # The continuation reads only the new session's metadata.
-            return _build_session_response(new_conv, [], "idle", agent_name=base_agent.name)
+            return _build_session_response(
+                new_conv, [], "idle", agent_name=base_agent.name, harness=fork_harness
+            )
         fork_items = await asyncio.to_thread(
             conversation_store.list_items,
             new_conv.id,
@@ -6639,6 +6647,7 @@ def register_core_routes(
             permission_level=level,
             last_task_error=None,
             agent_name=base_agent.name,
+            harness=fork_harness,
         )
         response.side_chat_allowed = await side_chat_allowed(user_id, new_conv.id, new_conv)
         return response

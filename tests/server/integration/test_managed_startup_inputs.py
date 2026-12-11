@@ -313,6 +313,64 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
         await service.shutdown()
 
 
+async def test_failed_expiry_count_keeps_the_dropped_input_for_retry(db_uri: str) -> None:
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
+
+    from omnigent.db.db_models import SqlConversationLabel
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    service = ManagedStartupInputs(store, HostRegistry())
+    app = FastAPI()
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "saved_message_delivery"}
+    )
+    dropped = await service.enqueue(
+        session.id,
+        SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "stable_id": uuid4().hex,
+                "content": [{"type": "input_text", "text": "Ticket activity"}],
+            },
+        ),
+        user_id="owner@example.com",
+        headers=Headers(),
+        first=False,
+        automatic="ticket_update",
+    )
+
+    def fail_ledger_write(flushing: Session, _context, _instances) -> None:
+        if any(
+            isinstance(row, SqlConversationLabel) and row.key == EXPIRED_AUTOMATIC_LABEL
+            for row in [*flushing.new, *flushing.dirty]
+        ):
+            raise RuntimeError("ledger storage failure")
+
+    try:
+        event.listen(Session, "before_flush", fail_ledger_write)
+        try:
+            with pytest.raises(RuntimeError, match="ledger storage failure"):
+                await service._expire_automatic(app, session.id, dropped)
+        finally:
+            event.remove(Session, "before_flush", fail_ledger_write)
+        # The drop and its count commit together, so a failed count leaves the input queued.
+        assert store.get_item(session.id, dropped.id).status == "in_progress"
+        assert store.get_automatic_expiry(session.id) is None
+
+        assert await service._expire_automatic(app, session.id, dropped)
+        assert store.get_item(session.id, dropped.id) is None
+        assert parse_automatic_expiry(store.get_automatic_expiry(session.id)).count == 1
+        assert not await service._expire_automatic(app, session.id, dropped)
+        assert parse_automatic_expiry(store.get_automatic_expiry(session.id)).count == 1
+    finally:
+        await service.shutdown()
+
+
 async def test_catch_up_survives_legacy_reader_refusal(db_uri: str) -> None:
     """Guard a mixed-version refusal that can erase a note after its count was reset."""
     from omnigent.server.host_registry import HostRegistry
@@ -2621,6 +2679,103 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
     assert reads.call_count == len(delays)
     deliver.assert_awaited_once_with(env.app, first_page[0].id, first_page[0])
     assert not startup._runner_workers
+
+
+@pytest.mark.parametrize(
+    ("session_count", "scenario"),
+    [
+        (33, "idle"),
+        (32, "idle"),
+        (5, "idle"),
+        (33, "busy_first_page"),
+        (33, "wake_between_pages"),
+        (33, "failed_reads"),
+    ],
+    ids=[
+        "idle_two_pages",
+        "idle_one_full_page",
+        "idle_one_page",
+        "busy_first_page",
+        "wake_between_pages",
+        "failed_reads",
+    ],
+)
+async def test_host_recovery_backs_off_per_scan_not_per_page(
+    startup_env: _Env,
+    monkeypatch: pytest.MonkeyPatch,
+    session_count: int,
+    scenario: str,
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server import startup_inputs
+
+    env = startup_env
+    startup = env.app.state.startup_inputs
+    host_id = uuid4().hex
+    connection = SimpleNamespace(registered_with_managed_token=True)
+    hosts = Mock()
+    hosts.get.return_value = connection
+    session_ids = [f"{index:032x}" for index in range(session_count)]
+    first_page = session_ids[:32]
+    # Work appears in the scan after the idle wait has reached its 30 s cap.
+    active_scan = 7
+    completed_scans = 0
+    between_pages = False
+    timeouts: list[float] = []
+
+    def read_page(requested_host: str, *, after: str | None) -> list[str]:
+        nonlocal completed_scans, between_pages
+        assert requested_host == host_id
+        if scenario == "failed_reads":
+            completed_scans += 1
+            raise RuntimeError("temporarily unavailable")
+        page = first_page if after is None else session_ids[32:]
+        if after is not None:
+            assert after == first_page[-1]
+        between_pages = len(page) == 32
+        if not between_pages:
+            completed_scans += 1
+        return page
+
+    async def recover(_app: Any, session_id: str, _connection: Any, **_: Any) -> bool:
+        # Only a session on the first page of the active scan has work.
+        return (
+            scenario == "busy_first_page"
+            and completed_scans == active_scan
+            and session_id == first_page[0]
+        )
+
+    async def wait_for(awaitable: Any, *, timeout: float) -> None:
+        awaitable.close()
+        timeouts.append(timeout)
+        if completed_scans == 8:
+            hosts.get.return_value = None
+        if scenario == "wake_between_pages" and completed_scans == active_scan and between_pages:
+            # An input queued for a first-page session wakes the gap between pages.
+            return
+        raise TimeoutError
+
+    monkeypatch.setattr(startup_inputs, "_feature_enabled", lambda *_: True)
+    monkeypatch.setattr(startup, "hosts", hosts)
+    monkeypatch.setattr(env.conv_store, "list_host_conversation_ids", read_page)
+    monkeypatch.setattr(startup, "_recover_session", recover)
+    monkeypatch.setattr(
+        startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "wait_for": wait_for})
+    )
+    startup.host_changed(env.app, host_id)
+    [(_, worker, _)] = startup._workers.values()
+    await asyncio.wait_for(worker, timeout=5)
+
+    idle_delays = [0.5, 1, 2, 4, 8, 16, 30, 30]
+    if scenario in ("busy_first_page", "wake_between_pages"):
+        # The active scan revisits soon, even though its last page found nothing.
+        idle_delays[active_scan] = 0.25
+    # A scan that spans two pages waits a short fixed gap between them.
+    spans_two_pages = session_count >= 32 and scenario != "failed_reads"
+    per_scan = [[0.25, idle] if spans_two_pages else [idle] for idle in idle_delays]
+    assert timeouts == [timeout for scan in per_scan for timeout in scan]
+    assert not startup._workers
 
 
 async def test_waking_a_host_worker_sets_its_event(startup_env: _Env) -> None:

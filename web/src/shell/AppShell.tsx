@@ -7,6 +7,7 @@ import {
   useLoadedConversations,
   useLoadedConversationsSelector,
 } from "@/hooks/useSidebarData";
+import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { PaneLoading } from "@/components/PageLoading";
 import { GridSessionsProvider, useGridSessions } from "@/grid/GridSessionsContext";
@@ -36,7 +37,8 @@ import {
   useRef,
   useState,
 } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import { toast } from "sonner";
 import { ShellCommandContext, ShellCommandDraftContext } from "./ShellCommandContext";
 import { useSplitOnScreen } from "./chatPaneToolbarHost";
@@ -189,6 +191,12 @@ import { ChatHeader } from "./ChatHeader";
 import { ProjectHomeHeaderActions, ProjectHomeTitle } from "@/projectHome/ProjectHomeHeader";
 import { useProjectToolsColumnStore } from "@/projectHome/FactoryProjectToolsRail";
 import { PROJECT_ID_PARAM, projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
+import {
+  useFactorySessionRole,
+  useFactorySessionProjectFixed,
+} from "@/projectHome/useFactorySessionRole";
+import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
+import { apiRoleId } from "@/projectHome/factoryTicketLabels";
 import { MobileHeaderControlsProvider } from "./MobileHeaderControlsSlot";
 import type {
   FilePosition,
@@ -243,6 +251,7 @@ import { requestSpaceRailTab, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { spaceRailKey } from "@/spaces/host/spaceSession";
 import { SpaceNewSessionPanel } from "@/spaces/ui/SpaceRailTabs";
 import { SpaceOpeningScreen } from "@/spaces/ui/SpaceOpeningScreen";
+import { SpaceFrameCacheHost } from "@/spaces/host/CachedSpaceFrame";
 import { useSessionSpaces } from "@/spaces/ui/spaceQueries";
 import { useAdoptStartedSpaceSession } from "@/spaces/ui/useAdoptStartedSpaceSession";
 
@@ -415,6 +424,7 @@ function sessionActionGates({
 }
 
 function useHeaderConversation(conversationId: string | undefined, conversationsLoading: boolean) {
+  const hasFixedFactoryProject = useFactorySessionProjectFixed();
   const serverConversationId = isTempConvId(conversationId) ? undefined : conversationId;
   // By-id reads, so other sessions' row updates skip the shell.
   const activeConv = useLoadedConversation(serverConversationId) ?? null;
@@ -445,13 +455,43 @@ function useHeaderConversation(conversationId: string | undefined, conversations
       ? (optimisticConversationTitle ?? UNTITLED_CONVERSATION_LABEL)
       : null) ||
     (isChildSession || activeSession?.id === conversationId ? UNTITLED_CONVERSATION_LABEL : null);
+  const hasLeadIdentity =
+    !isChildSession &&
+    apiRoleId(activeSession?.labels?.["omnigent.project_identity_id"] ?? "") === LEAD_IDENTITY_ID;
+  const leadRole = useFactorySessionRole({
+    sessionId:
+      !isChildSession &&
+      activeSession != null &&
+      activeSession.id === conversationId &&
+      (!breadcrumbConv || breadcrumbConv.project_id === activeSession.projectId) &&
+      hasLeadIdentity
+        ? activeSession.id
+        : null,
+    projectId: activeSession?.projectId,
+    labels: activeSession?.labels,
+  });
+  const leadProjectId = leadRole?.id === LEAD_IDENTITY_ID ? activeSession?.projectId : null;
+  const headerProjectId = breadcrumbConv ? breadcrumbConv.project_id : leadProjectId;
   const headerProjectSummary =
-    breadcrumbConv?.project_id != null
-      ? projectSummaries?.find((p) => p.id === breadcrumbConv.project_id)
+    headerProjectId != null ? projectSummaries?.find((p) => p.id === headerProjectId) : undefined;
+  const sharedProject = useQuery({
+    queryKey: projectByIdKey(leadProjectId),
+    queryFn: () => getProject(leadProjectId!),
+    enabled: !!leadProjectId && !headerProjectSummary,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const sharedFactoryProject =
+    !sharedProject.error && sharedProject.data != null && sharedProject.data.id === leadProjectId
+      ? { name: sharedProject.data.name, icon: sharedProject.data.config?.icon }
       : undefined;
+  const factoryProject = leadProjectId ? (headerProjectSummary ?? sharedFactoryProject) : undefined;
   const headerProjectName =
-    headerProjectSummary?.name ?? breadcrumbConv?.labels?.[PROJECT_LABEL_KEY] ?? null;
-  const headerProjectIcon = headerProjectSummary?.icon ?? null;
+    factoryProject?.name ??
+    headerProjectSummary?.name ??
+    (hasLeadIdentity ? null : breadcrumbConv?.labels?.[PROJECT_LABEL_KEY]) ??
+    null;
+  const headerProjectIcon = factoryProject?.icon ?? headerProjectSummary?.icon ?? null;
   const headerTitleLinkTo =
     isChildSession && activeSession?.parentSessionId
       ? `/c/${activeSession.parentSessionId}`
@@ -529,6 +569,8 @@ function useHeaderConversation(conversationId: string | undefined, conversations
     conversationTitle: headerConversationTitle,
     projectName: headerProjectName,
     projectIcon: headerProjectIcon,
+    showProjectName: factoryProject != null,
+    projectReadOnly: hasFixedFactoryProject(activeSession) || hasFixedFactoryProject(activeConv),
     titleLinkTo: headerTitleLinkTo,
     actionConversation,
     canShare,
@@ -3040,6 +3082,7 @@ function AppShellImpl() {
   // desktop rail's two tabs); the entry picks the scope the drawer opens in.
   const openFilesDrawer = useCallback(
     (flatView: boolean) => {
+      if (conversationId) requestSandboxWake(conversationId);
       setSelectedFilePath(null); // close file viewer
       clearFileViewerUrl();
       setPanelInitialKey(null); // close terminals panel
@@ -3053,7 +3096,7 @@ function AppShellImpl() {
       setFilesDrawerFlatView(flatView);
       setFilesPanelOpen(true);
     },
-    [clearFileViewerUrl, setPanelInitialKey],
+    [clearFileViewerUrl, conversationId, setPanelInitialKey],
   );
   const openFilesPanel = () => openFilesDrawer(false);
   const openChangesPanel = () => openFilesDrawer(true);
@@ -3096,6 +3139,7 @@ function AppShellImpl() {
   // drawer (matches the desktop rail's Pull Requests tab; the panel handles all
   // states — not-a-git-repo, no provider CLI, unauthenticated, no PR — itself).
   const openGithubPanel = useCallback(() => {
+    if (conversationId) requestSandboxWake(conversationId);
     setSelectedFilePath(null); // close file viewer
     clearFileViewerUrl();
     setPanelInitialKey(null); // close terminals panel
@@ -3107,7 +3151,7 @@ function AppShellImpl() {
     setSideChatsPanelOpen(false); // close mobile side-chats drawer
     setContentSearchPanelOpen(false); // close mobile content-search drawer
     setGithubPanelOpen(true);
-  }, [clearFileViewerUrl, setPanelInitialKey]);
+  }, [clearFileViewerUrl, conversationId, setPanelInitialKey]);
 
   // Mobile FAB → "Tasks" opens the desktop rail's Tasks tab as a
   // full-screen drawer.
@@ -3145,6 +3189,9 @@ function AppShellImpl() {
   function showTabsPage(
     page: "files" | "changes" | "github" | "subagents" | "tasks" | "content-search",
   ) {
+    if ((page === "files" || page === "changes" || page === "github") && conversationId) {
+      requestSandboxWake(conversationId);
+    }
     selectRightRailTab(page);
     revealTabsSidebar();
   }
@@ -3166,6 +3213,7 @@ function AppShellImpl() {
         openGithubPanel();
         return;
       }
+      if (conversationId) requestSandboxWake(conversationId);
       if (tabsModeRef.current) {
         const tabsSession = tabsSessionRef.current;
         if (tabsSession === null) return;
@@ -3214,6 +3262,7 @@ function AppShellImpl() {
         tabs.showWorkspacePullRequests(tabsSession, target, { background: options.background }),
       );
       if (options.background) return;
+      requestSandboxWake(tabsSession);
       revealTabsSidebar();
       writeSessionWorkspaceState(tabsSession, { open: true });
     },
@@ -3236,6 +3285,7 @@ function AppShellImpl() {
           openFilesDrawer(false);
           return;
         }
+        requestSandboxWake(conversationId);
         showScopeView();
         setSelectedTerminalKey(null);
         if (!terminalFirst) setPanelInitialKey(null);
@@ -3609,6 +3659,8 @@ function AppShellImpl() {
       <AppShellListObservers conversationId={conversationId} />
       {/* Covers the page while a space opened from a link in this tab comes up beside its session. */}
       <SpaceOpeningScreen />
+      {/* Runs the frames of spaces the viewer left, so coming back to one shows it at once. */}
+      <SpaceFrameCacheHost />
       {/* Covers the page until the user chooses to stay in the browser. */}
       {handedOverConversation && <DesktopAppHandoffPage conversationId={handedOverConversation} />}
       {/* One for the whole window, so a grid of sidebars runs each request once. */}
@@ -3811,6 +3863,8 @@ function AppShellImpl() {
                     conversationTitle={header.conversationTitle}
                     projectName={header.projectName}
                     projectIcon={header.projectIcon}
+                    showProjectName={header.showProjectName}
+                    projectReadOnly={header.projectReadOnly}
                     titleLinkTo={header.titleLinkTo}
                     pageTitle={
                       projectHomeName !== null ? (
