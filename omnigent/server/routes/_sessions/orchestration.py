@@ -56,6 +56,7 @@ from omnigent.entities.conversation import (
     TerminalCommandSubmission,
     external_item_id,
     parse_item_data,
+    without_runtime_origin,
 )
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError, WrongReplicaError
@@ -80,6 +81,7 @@ from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
+from omnigent.inner.native_attachments import FRAMEWORK_NOTICE_BLOCK_TYPE
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import (
@@ -184,6 +186,7 @@ from omnigent.server.managed_hosts import (
     read_managed_repo_workspaces,
     stop_archived_session_sandbox,
 )
+from omnigent.server.message_sender import session_sender_context
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
@@ -285,6 +288,7 @@ from omnigent.server.routes._sessions.helpers import (
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
+    _attention_for_runner,
     _await_settled_managed_launch,
     _blocked_on_for,
     _build_new_item,
@@ -395,6 +399,7 @@ from omnigent.server.routes._sessions.helpers import (
     _session_status_from_cache,
     _session_status_with_child_rollup,
     _SessionEventDispatchResult,
+    _set_usage_and_record_daily_cost,
     _signal_terminal_resolved_harness_elicitation,
     _spec_harness,
     _stable_id_reuse_is_exact_retry,
@@ -1871,6 +1876,12 @@ def _build_session_response(
         or native_coding_agent_for_harness(harness) is not None
     ):
         labels = {**labels, _CLAUDE_NATIVE_UI_LABEL_KEY: _CLAUDE_NATIVE_UI_LABEL_VALUE}
+    # As in the session list, a known-offline runner has no live shell or prompt.
+    background_work_running, blocked_on = _attention_for_runner(
+        runner_online is False,
+        conv.background_work_running is True,
+        _blocked_on_for(conv.id, conv.blocked_on),
+    )
     return SessionResponse(
         id=conv.id,
         agent_id=conv.agent_id,
@@ -1940,6 +1951,8 @@ def _build_session_response(
         archived=conv.archived,
         # Replay the last native Plan after a Server restart.
         todos=conv.session_todos,
+        background_work_running=background_work_running,
+        blocked_on=blocked_on,
         model_options=[
             NativeModelOption.model_validate(option) for option in (model_options or [])
         ],
@@ -2585,7 +2598,6 @@ def _persist_native_cumulative_usage(
                 merged[child_id] = max(float(merged.get(child_id, 0.0)), child_cost)
         current["subagent_costs_usd"] = merged
 
-    conversation_store.set_session_usage(session_id, current)
     # Per-user daily rollup. Native reports cumulative totals, so the turn's
     # delta is the increase in cumulative cost. Uses the authoritative
     # ``total_cost_usd`` (= statusLine S), NOT ``policy_cost_usd`` — the
@@ -2593,7 +2605,10 @@ def _persist_native_cumulative_usage(
     new_cost = float(current.get("total_cost_usd", 0.0) or 0.0)
     # Non-negative by the monotonic clamp above; ``max(0.0, ...)`` keeps the
     # daily rollup from ever being clawed back even if that invariant changes.
-    _record_daily_cost(conv, max(0.0, new_cost - old_cost), conversation_store)
+    # One transaction for the usage and the daily rollup: one commit per report.
+    _set_usage_and_record_daily_cost(
+        session_id, conv, current, max(0.0, new_cost - old_cost), conversation_store
+    )
     return _priced_cost_for_display(current)
 
 
@@ -4270,6 +4285,10 @@ def _undelivered_input_content(event: Mapping[str, Any]) -> list[dict[str, Any]]
     raw = event.get("input_content")
     if not isinstance(raw, list) or not raw or not all(isinstance(b, dict) for b in raw):
         return None
+    # Framework notices travel beside the message for this turn only; store what was typed.
+    raw = [block for block in raw if block.get("type") != FRAMEWORK_NOTICE_BLOCK_TYPE]
+    if not raw:
+        return None
     try:
         # UTF-8 bytes, as the session event request limit counts them.
         encoded = json.dumps(raw, separators=(",", ":"), ensure_ascii=False).encode()
@@ -5117,8 +5136,9 @@ async def _publish_runner_recovered_status_impl(
     :param require_disconnect_code: When ``True`` (passive-reconnect
         caller), only clear if the persisted ``last_task_error.code`` is
         ``runner_disconnected``; when ``False`` (default, explicit
-        rebind/handshake), clear any stale ``failed`` state. Labels are
-        cleared in both cases.
+        rebind/handshake), clear any stale ``failed`` state. Error labels are
+        cleared in both cases; a passive reconnect keeps the run-interruption
+        marker so the Inbox can still offer to resume the lost turn.
     :returns: None.
     """
     status_intake = _next_status_intake()
@@ -5163,7 +5183,9 @@ async def _publish_runner_recovered_status_impl(
         disconnect_outcome.note_disconnect_failure_cleared(
             session_id, failure_code="runner_disconnected"
         )
-    await _persist_session_status_error_labels(session_id, None, conversation_store)
+    await _persist_session_status_error_labels(
+        session_id, None, conversation_store, keep_run_interruption=require_disconnect_code
+    )
 
 
 _RUNNER_OFFLINE_RETRY_DELAYS_S = (0.5, 1.0)
@@ -8109,10 +8131,14 @@ async def _forward_native_subagent_terminal_failure(
     ``failed`` branch of ``external_session_status`` in
     :func:`post_event`): forward an ``external_session_status: failed``
     edge — carrying the boot error as ``output`` so it lands in the
-    parent's inbox — to the sub-agent's own runner, then require the
-    forward to land. The runner's ``external_session_status`` handler
-    maps ``failed`` to ``mark_subagent_work_terminal(status="failed")``,
-    which marks the parent's work entry terminal and wakes the parent.
+    parent's inbox — to the sub-agent's own runner. The runner's
+    ``external_session_status`` handler maps ``failed`` to
+    ``mark_subagent_work_terminal(status="failed")``, which marks the
+    parent's work entry terminal and wakes the parent.
+
+    Callers have already stored and published the failed turn, so a forward
+    that doesn't land is logged rather than raised: failing the request would
+    only invite the sender to resend a message that was already taken.
 
     No-ops for non-sub-agent sessions and for codex-internal sub-agents
     (tracked inside the same app-server thread tree, with no runner
@@ -8125,9 +8151,6 @@ async def _forward_native_subagent_terminal_failure(
     :param runner_router: Router used to resolve the sub-agent's runner,
         or ``None`` (then the global client is used).
     :returns: None.
-    :raises OmnigentError: If the parent's runner could not be reached
-        or rejected the forwarded failure status — dropping it would
-        strand the parent waiting forever.
     """
     if conv.kind != "sub_agent" or _is_codex_native_subagent(conv):
         return
@@ -8142,7 +8165,15 @@ async def _forward_native_subagent_terminal_failure(
         runner_router,
         forward_body,
     )
-    _require_external_status_forward(session_id, "failed", runner_result)
+    try:
+        _require_external_status_forward(session_id, "failed", runner_result)
+    except OmnigentError as exc:
+        _logger.warning(
+            "Sub-agent %s failed to start, and its parent's runner wasn't told: %s",
+            session_id,
+            exc,
+            extra={"session_id": session_id},
+        )
 
 
 def _build_native_terminal_message_event(
@@ -8195,6 +8226,10 @@ def _build_native_terminal_message_event(
     }
     if agent_revision is not None:
         event["agent_revision"] = agent_revision
+    from omnigent.tools.browser_agent_tools import host_chrome_turn_flag
+
+    # So the session's runner hears host Chrome turned on: an off answer isn't re-read.
+    event.update(host_chrome_turn_flag())
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).
@@ -8228,6 +8263,8 @@ async def _forward_native_terminal_message(
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
     factory_capped_input: bool = False,
+    name_sender: bool = False,
+    sender: str | None = None,
 ) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -8254,6 +8291,8 @@ async def _forward_native_terminal_message(
     :param input_delivery: Queued input identifiers and original enqueue time.
     :param agent_revision: Effective spec revision used to invalidate runner caches.
     :param native_shell_authorized: Owner authorization for this shell delivery.
+    :param name_sender: Add the sender beside the typed text, for Claude Code only.
+    :param sender: Stored author of the message, e.g. ``"alice@example.com"``.
     :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -8268,6 +8307,11 @@ async def _forward_native_terminal_message(
     )
     if factory_capped_input:
         event["factory_capped_input"] = True
+    if name_sender and isinstance(event.get("content"), list):
+        from omnigent.server.message_sender import claude_native_content_with_sender
+
+        # Claude Code types the content as sent; the sender rides beside it for one turn.
+        event["content"] = claude_native_content_with_sender(event["content"], sender)
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -8883,6 +8927,7 @@ async def _forward_event_to_runner(
     host_store: HostStore | None = None,
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
+    sender_context: bool = False,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -9000,7 +9045,10 @@ async def _forward_event_to_runner(
                     extra={"session_id": session_id},
                 )
 
-    from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
+    from omnigent.tools.browser_agent_tools import (
+        browser_agent_tools_turn_flag,
+        host_chrome_turn_flag,
+    )
 
     # Flatten SessionEventInput {type, data} into the runner's
     # discriminated-union shape {type, ...data_fields}. The runner's
@@ -9030,6 +9078,8 @@ async def _forward_event_to_runner(
         # — no worse than the pre-hint behavior.
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
+        # So a runner hears host Chrome turned on without asking the server.
+        **host_chrome_turn_flag(),
     }
     if agent_revision is not None:
         runner_body["agent_revision"] = agent_revision
@@ -9377,6 +9427,12 @@ async def _forward_event_to_runner(
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
     # response to drain — events flow through GET /stream.
+    if sender_context and body.type == "message" and isinstance(runner_body.get("content"), list):
+        from omnigent.server.message_sender import runner_message_content
+
+        runner_body["content"] = runner_message_content(
+            runner_body["content"], created_by, _effective_harness or _resolve_harness(conv)
+        )
     try:
         _forward_resp = await runner_client.post(
             f"/v1/sessions/{session_id}/events",
@@ -9833,6 +9889,7 @@ async def _dispatch_session_event_to_runner_impl(
     startup_input: StartupInputContext | None = None,
     native_terminal: _NativeTerminalCheck | None = None,
     factory: FactoryRuntime | None = None,
+    sender_context: bool = False,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -10220,6 +10277,8 @@ async def _dispatch_session_event_to_runner_impl(
                 ),
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
+                name_sender=sender_context and native_harness == "claude-native",
+                sender=created_by,
                 native_shell_authorized=native_shell_authorized,
                 factory_capped_input=(
                     startup_input is not None
@@ -10316,6 +10375,7 @@ async def _dispatch_session_event_to_runner_impl(
         host_store=host_store,
         agent_revision=agent_revision,
         startup_input_id=startup_input.input_id if startup_input is not None else None,
+        sender_context=sender_context,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
@@ -12317,9 +12377,36 @@ async def _evaluate_policy_with_fresh_engine(
     """Build and evaluate atomically against persisted policy state."""
     async with _policy_evaluation_lock(session_id):
         engine = await asyncio.to_thread(
-            _build_policy_engine_from_spec, spec, session_id, conversation_store, conv
+            _build_policy_engine_for_context, spec, session_id, conversation_store, conv, ctx
         )
         return engine, await engine.evaluate(ctx)
+
+
+def _build_policy_engine_for_context(
+    spec: AgentSpec,
+    session_id: str,
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    ctx: EvaluationContext,
+) -> PolicyEngine:
+    """
+    Build a fresh engine; read an unread tool result only if it could see it.
+
+    :param spec: The session's agent spec.
+    :param session_id: The session id, e.g. ``"conv_abc123"``.
+    :param conversation_store: Store the engine reads policy state from.
+    :param conv: The session's conversation row.
+    :param ctx: The context the engine is built to evaluate. When its content is
+        an :class:`_UnreadToolResult` and a policy of the new engine could see
+        it, the runner's reply is parsed into it here, before evaluation.
+    :returns: The engine.
+    """
+    engine = _build_policy_engine_from_spec(spec, session_id, conversation_store, conv)
+    if isinstance(ctx.content, _UnreadToolResult) and _tool_result_policy_may_fire(
+        engine, ctx.tool_name or ""
+    ):
+        ctx.content.read()
+    return engine
 
 
 async def _evaluate_tool_call_policy(
@@ -13612,6 +13699,14 @@ def _spec_leaves_permission_mode_open(spec: AgentSpec | None) -> bool:
     return not any(key in spec.executor.config for key in _SPEC_PERMISSION_MODE_KEYS)
 
 
+def _factory_project_active(factory: Any, project_id: str | None) -> bool:
+    """Whether *project_id* is a project with Factory active, as the Factory routes check it."""
+    if factory is None or project_id is None or not factory.may_be_enabled():
+        return False
+    project = factory.project(project_id)
+    return project is not None and factory.project_active(project)
+
+
 def _creator_permission_launch_options(
     creator: Conversation,
     body: SessionCreateInput,
@@ -14515,6 +14610,7 @@ async def _create_session_from_existing_agent(
     # Inherit the creator's mode only when the request, automation and readable spec
     # select none.
     creator_permission_labels: dict[str, str] = {}
+    inherits_factory_mode = False
     if (
         inherits_modes
         and needs_launch_args_from_spec
@@ -14533,14 +14629,15 @@ async def _create_session_from_existing_agent(
         )
         if creator_launch_options is not None:
             validated_launch_args, creator_permission_labels = creator_launch_options
+            # A creator's mode is refused to a child only in a Factory project, as roles are.
+            inherits_factory_mode = await asyncio.to_thread(
+                _factory_project_active, factory, created_by.project_id
+            )
 
-    # No Factory role's session, the Lead's included, runs in a mode that skips
-    # approval, even when the owner asks for it in person. Auto is as hands-off as a
-    # role's session gets.
+    # No Factory role's session, the Lead's included, and no Factory child that inherits
+    # its creator's mode runs in a mode that skips approval, even when the owner asks for
+    # it in person. Auto is as hands-off as a role's session gets.
     if approval_required:
-        from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
-        from omnigent.server.scheduled.fire import launch_args_skip_approval
-
         role_spec = sub_spec if sub_spec is not None else own_spec
         if (
             body.permission_mode is None
@@ -14553,6 +14650,10 @@ async def _create_session_from_existing_agent(
                 from omnigent.factory.role_launch import role_permission_args
 
                 validated_launch_args = role_permission_args(selected_harness, stored_mode)
+
+    if approval_required or inherits_factory_mode:
+        from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+        from omnigent.server.scheduled.fire import launch_args_skip_approval
 
         modes = {body.permission_mode, *automation_permission_labels.values()}
         modes |= set(creator_permission_labels.values())
@@ -14999,6 +15100,19 @@ async def _create_session_from_existing_agent(
 
     async def deliver_initial_items(target: Conversation, items: list[Any]) -> None:
         """Send *items* to *target*'s runner, or seed its history when it has none."""
+        # Seeded items come from the client, which can't claim runner provenance
+        # where sender context is on.
+        if any(
+            getattr(item, "type", None) == "message"
+            and without_runtime_origin(item.data) is not item.data
+            for item in items
+        ) and await session_sender_context(request.app, target):
+            items = [
+                item.model_copy(update={"data": without_runtime_origin(item.data)})
+                if getattr(item, "type", None) == "message"
+                else item
+                for item in items
+            ]
         runner_client = await _get_runner_client(
             target.id,
             runner_router,
@@ -15029,6 +15143,7 @@ async def _create_session_from_existing_agent(
             )
             # Dispatch (not a plain forward) so native-terminal sessions take the
             # single-writer bypass — otherwise the forwarder's echo duplicates the kickoff.
+            sender_context = await session_sender_context(request.app, target)
             for item in items:
                 pending_background_title = prepare_background_session_title(
                     coordinator=background_title_coordinator,
@@ -15048,6 +15163,7 @@ async def _create_session_from_existing_agent(
                         file_store=file_store,
                         artifact_store=artifact_store,
                         created_by=_attribution_user(user_id),
+                        sender_context=sender_context,
                         runner_router=runner_router,
                         host_store=getattr(request.app.state, "host_store", None),
                         background_titles_enabled=background_session_titles_enabled(
@@ -15312,6 +15428,192 @@ async def _child_session_summaries_from_conversations(
         )
         for child in children
     ]
+
+
+# A successful runner ``/mcp/execute`` reply is ``JSONResponse({"result": {"output": output}})``:
+# this prefix, one JSON string, then ``}}``.
+_RUNNER_MCP_OUTPUT_PREFIX = b'{"result":{"output":'
+_RUNNER_MCP_OUTPUT_SUFFIX = b"}}"
+
+
+def _tool_result_policy_may_fire(engine: PolicyEngine, tool_name: str) -> bool:
+    """
+    Whether a TOOL_RESULT policy could see or change this tool's result.
+
+    Conservative: a policy that self-selects (``on`` unset) or has a selector for
+    TOOL_RESULT on this tool counts, whatever its label ``condition``. Content
+    capture counts too, since evaluation records the result on its span.
+
+    :param engine: The engine built for this call's TOOL_CALL phase; it carries the
+        same policies the TOOL_RESULT phase would build.
+    :param tool_name: The namespaced tool name, e.g. ``"github__search"``.
+    :returns: ``False`` only when evaluating TOOL_RESULT is a no-op ALLOW.
+    """
+    from omnigent.runtime import telemetry
+
+    if telemetry.should_capture_content():
+        return True
+    for policy in engine.policies:
+        selectors = policy.spec.on
+        if selectors is None:
+            return True
+        for selector in selectors:
+            if selector.phase == Phase.TOOL_RESULT and selector.tool_name in (None, tool_name):
+                return True
+    return False
+
+
+# Bytes a JSON string may not carry unescaped.
+_JSON_CONTROL_BYTES = bytes(range(0x20))
+
+
+def _runner_mcp_output_json(body: bytes) -> memoryview | None:
+    """
+    Return a runner reply's ``output`` as its serialized JSON string, unparsed.
+
+    :param body: The runner's ``/mcp/execute`` response body.
+    :returns: A view of the ``output`` member's bytes when the reply is exactly
+        ``{"result":{"output":"..."}}`` and that member is one valid JSON string.
+        ``None`` for any other reply (an error, an MRTR ``input_required``, another
+        shape, a malformed string), which the caller parses as before.
+    """
+    start, end = len(_RUNNER_MCP_OUTPUT_PREFIX), len(body) - len(_RUNNER_MCP_OUTPUT_SUFFIX)
+    if (
+        end - start < 2
+        or not body.startswith(_RUNNER_MCP_OUTPUT_PREFIX)
+        or not body.endswith(_RUNNER_MCP_OUTPUT_SUFFIX)
+        or body[start] != 0x22  # '"'
+        or body[end - 1] != 0x22
+    ):
+        return None
+    if (
+        body.find(b"\\", start + 1, end - 1) == -1
+        and body.find(b'"', start + 1, end - 1) == -1
+        and body.isascii()
+        and len(body.translate(None, _JSON_CONTROL_BYTES)) == len(body)
+    ):
+        # Plain ASCII with no escape, quote or control byte: already a valid string.
+        return memoryview(body)[start:end]
+    try:
+        # Exactly one valid JSON string. Decode strictly first: json.loads of bytes
+        # passes encoded surrogates, which would reach the client as invalid UTF-8.
+        valid = isinstance(json.loads(body[start:end].decode("utf-8")), str)
+    except ValueError:
+        return None
+    return memoryview(body)[start:end] if valid else None
+
+
+class _UnreadToolResult(dict[str, Any]):
+    """
+    TOOL_RESULT content, ``{"result": ...}``, whose result hasn't been parsed yet.
+
+    The engine built for the phase reads it (see
+    :func:`_build_policy_engine_for_context`) only when one of its policies
+    could see the result; then :meth:`read` parses the runner's reply into it
+    before the evaluation. Otherwise ``"result"`` stays ``None`` and no policy
+    reads it.
+
+    :param parse: Parses the runner's reply, e.g. ``exec_resp.json``.
+    """
+
+    def __init__(self, parse: Callable[[], Any]) -> None:
+        super().__init__(result=None)
+        self._parse = parse
+        self.exec_data: dict[str, Any] | None = None
+
+    def read(self) -> None:
+        """Parse the runner's reply and put its output in ``"result"``."""
+        self.exec_data = cast("dict[str, Any]", self._parse())
+        self["result"] = self.exec_data.get("result", {}).get("output", "")
+
+
+async def _forward_runner_mcp_output(
+    rpc_id: int | str | None,
+    output_json: memoryview,
+    parse: Callable[[], Any],
+    *,
+    session_id: str,
+    spec: AgentSpec,
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    tool_name: str,
+    arguments: dict[str, Any],
+    actor: dict[str, str] | None,
+) -> Response | tuple[dict[str, Any], PolicyEngine, PolicyResult] | None:
+    """
+    Run the TOOL_RESULT phase and relay the runner's string when nothing reads it.
+
+    The phase evaluates under the session's policy lock against a freshly built
+    engine (its span and any label seeding included). When that engine has no
+    policy that could see the result, the result is left out and the runner's
+    string relayed. When it does (one appeared after the TOOL_CALL phase), the
+    reply is parsed there and the same engine evaluates the real result.
+
+    :param rpc_id: The JSON-RPC request id, e.g. ``1``.
+    :param output_json: The runner's ``output`` as a serialized JSON string, from
+        :func:`_runner_mcp_output_json`.
+    :param parse: Parses the runner's reply, e.g. ``exec_resp.json``.
+    :param session_id: The session id, e.g. ``"conv_abc123"``.
+    :param spec: The session's agent spec.
+    :param conversation_store: Store the engine reads policy state from.
+    :param conv: The session's conversation row.
+    :param tool_name: The namespaced tool name, e.g. ``"github__search"``.
+    :param arguments: The arguments the runner ran the tool with.
+    :param actor: Policy principal, as for the TOOL_CALL phase.
+    :returns: The JSON-RPC response when relayed; ``(exec_data, engine, result)``
+        when the reply was parsed and evaluated, for the caller to finish; or
+        ``None`` when the caller has to parse and evaluate itself (the phase
+        returned anything but a plain ALLOW without reading the result).
+    """
+    unread = _UnreadToolResult(parse)
+    ctx = EvaluationContext(
+        phase=Phase.TOOL_RESULT,
+        content=unread,
+        tool_name=tool_name,
+        request_data={"name": tool_name, "arguments": arguments},
+        actor=actor,
+    )
+    engine, result = await _evaluate_policy_with_fresh_engine(
+        session_id, spec, conversation_store, conv, ctx
+    )
+    if unread.exec_data is not None:
+        return unread.exec_data, engine, result
+    if (
+        result.action != PolicyAction.ALLOW
+        or result.data is not None
+        or result.set_labels
+        or result.state_updates
+    ):
+        return None
+    _logger.debug(
+        "MCP tools/call relayed the runner's result: session=%r tool=%r output_json_len=%d",
+        session_id,
+        tool_name,
+        len(output_json),
+        extra={"session_id": session_id},
+    )
+    return _mcp_ok_text_json_response(rpc_id, output_json)
+
+
+def _mcp_ok_text_json_response(
+    rpc_id: int | str | None, text_json: bytes | memoryview
+) -> Response:
+    """
+    The JSON-RPC success response for one text content block, from its JSON string.
+
+    Same members and order as ``_mcp_ok_response(rpc_id, {"content": [{"type":
+    "text", "text": text}]})``; only the string's escaping may differ (the runner
+    writes non-ASCII as UTF-8 rather than ``\\u`` escapes).
+
+    :param rpc_id: The JSON-RPC request id, e.g. ``1``.
+    :param text_json: The text as a serialized JSON string, quotes included.
+    :returns: A :class:`Response` with ``Content-Type: application/json``.
+    """
+    head = json.dumps({"jsonrpc": "2.0", "id": rpc_id})[:-1].encode()
+    body = b"".join(
+        (head, b', "result": {"content": [{"type": "text", "text": ', text_json, b"}]}}")
+    )
+    return Response(content=body, media_type="application/json")
 
 
 async def _handle_mcp_tools_call(
@@ -15585,6 +15887,8 @@ async def _handle_mcp_tools_call(
     from omnigent.runner.tool_dispatch import MCP_PROXY_FORWARD_TIMEOUT_S
 
     runner_client: httpx.AsyncClient | None = None
+    output_json: memoryview | None = None
+    tool_result_verdict: PolicyResult | None = None
     registry_config = None
     if request is not None and getattr(request.app.state, "mcp_registry", None) is not None:
         registry_config = next(
@@ -15634,7 +15938,16 @@ async def _handle_mcp_tools_call(
                 timeout=MCP_PROXY_FORWARD_TIMEOUT_S,
             )
             exec_resp.raise_for_status()
-            exec_data = exec_resp.json()
+            # With no TOOL_RESULT policy to apply, relay the runner's output string as
+            # it sent it: parsing a large result and rendering it again holds the
+            # event loop (and the GIL) for every byte.
+            output_json = (
+                None
+                if _tool_result_policy_may_fire(engine, namespaced_name)
+                else _runner_mcp_output_json(exec_resp.content)
+            )
+            # Relayed results never reach the parsed path below; a fallback parses.
+            exec_data = exec_resp.json() if output_json is None else {}
         except ConnectionError as exc:
             _logger.warning("Runner MCP execute detached: %s", exc, exc_info=True)
             if operation_id is not None:
@@ -15647,6 +15960,27 @@ async def _handle_mcp_tools_call(
         except Exception as exc:  # noqa: BLE001
             _logger.warning("Runner MCP execute failed: %s", exc, exc_info=True)
             return _mcp_error_response(rpc_id, -32000, "Runner MCP execute failed.")
+        if output_json is not None:
+            forwarded = await _forward_runner_mcp_output(
+                rpc_id,
+                output_json,
+                exec_resp.json,
+                session_id=session_id,
+                spec=spec,
+                conversation_store=conversation_store,
+                conv=conv,
+                tool_name=namespaced_name,
+                arguments=arguments,
+                actor=actor,
+            )
+            if isinstance(forwarded, Response):
+                return forwarded
+            if forwarded is not None:
+                # A TOOL_RESULT policy appeared during the call: the fresh engine
+                # parsed and evaluated the result; finish with that verdict.
+                exec_data, engine, tool_result_verdict = forwarded
+            else:
+                exec_data = exec_resp.json()
     if "error" in exec_data:
         err = exec_data["error"]
         return _mcp_error_response(
@@ -15758,9 +16092,12 @@ async def _handle_mcp_tools_call(
         request_data={"name": namespaced_name, "arguments": arguments},
         actor=actor,
     )
-    engine, result_policy = await _evaluate_policy_with_fresh_engine(
-        session_id, spec, conversation_store, conv, result_ctx
-    )
+    if tool_result_verdict is None:
+        engine, result_policy = await _evaluate_policy_with_fresh_engine(
+            session_id, spec, conversation_store, conv, result_ctx
+        )
+    else:
+        result_policy = tool_result_verdict
 
     if result_policy.set_labels and result_policy.action != PolicyAction.ASK:
         await asyncio.to_thread(engine.apply_label_writes, result_policy.set_labels)

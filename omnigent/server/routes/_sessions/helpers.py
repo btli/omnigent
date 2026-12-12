@@ -61,6 +61,7 @@ from omnigent.entities import (
 )
 from omnigent.entities.conversation import (
     ITEM_TYPE_TO_DATA_CLS,
+    RUNTIME_MESSAGE_ORIGIN,
     humanize_mention_markers,
     parse_item_data,
 )
@@ -285,6 +286,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_status_cache,
     _session_terminal_pending_cache,
     _session_turn_end_notifications,
+    _shutdown_cancelled_managed_launch_tasks,
     _unbound_managed_launch_tasks,
     build_policy_engine,
     deny_sentinel,
@@ -360,6 +362,7 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    RUN_INTERRUPTED_AT_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     muted_label_key,
@@ -386,6 +389,7 @@ if TYPE_CHECKING:
 
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.server.host_session_recovery import HostSessionRecoverer
+    from omnigent.server.runner_session_init import RunnerSessionInitializer
     from omnigent.session_recovery import SessionRecovery
 
 
@@ -1217,6 +1221,41 @@ def _client_supplied_hook_elicitation_id(
     return raw
 
 
+#: The Claude permission hook mints this id from 128 random bits for each prompt
+#: and re-sends it only for that prompt, so a verdict stored under it answers it.
+_PER_PROMPT_ELICITATION_ID_RE = re.compile(r"^elicit_claude_[0-9a-f]{32}$")
+#: How long such a verdict stays adoptable without a fingerprint; a held poll
+#: cut by a stopping server re-parks within seconds.
+_UNFINGERPRINTED_VERDICT_MAX_AGE_S = 30.0
+
+
+def _verdict_proven_for_re_park(
+    tombstone: _PreResolvedHarnessElicitation,
+    elicitation_id: str,
+    request_fingerprint: str | None,
+) -> bool:
+    """
+    Whether a stored web verdict provably answers the re-parking prompt.
+
+    Equal fingerprints prove it. A server that never saw the prompt, because
+    the server holding it stopped, stores the verdict without a fingerprint;
+    a per-prompt id re-parked soon after still proves it, since no other
+    question carries that id.
+
+    :param tombstone: Verdict-carrying tombstone being consumed.
+    :param elicitation_id: The re-parking hook's id, e.g.
+        ``"elicit_claude_0f3a..."``.
+    :param request_fingerprint: Digest of the re-park's request params.
+    :returns: ``True`` when the verdict may be handed to the re-park.
+    """
+    if tombstone.request_fingerprint is not None:
+        return request_fingerprint == tombstone.request_fingerprint
+    return (
+        _PER_PROMPT_ELICITATION_ID_RE.fullmatch(elicitation_id) is not None
+        and time.time() - tombstone.created_at <= _UNFINGERPRINTED_VERDICT_MAX_AGE_S
+    )
+
+
 def _consume_pre_resolved_harness_elicitation(
     session_id: str,
     elicitation_id: str,
@@ -1230,14 +1269,15 @@ def _consume_pre_resolved_harness_elicitation(
         ``"elicit_codex_abc123"``.
     :param request_fingerprint: Digest of the consuming re-park's request
         params, e.g. a sha256 hex string. A verdict-carrying tombstone
-        is adopted ONLY on a proven same-question match: both sides
-        must carry a fingerprint and they must be equal. Any other
-        combination (either side ``None``, or a mismatch) fails closed
-        — the tombstone is dropped and the prompt is re-published — so
-        a stale approval can never gate a DIFFERENT question that
-        reused this id. Terminal-side tombstones (``result is None``)
-        skip the check: adopting one only fail-asks, and their producer
-        has no params to fingerprint.
+        is adopted ONLY on a proven same-question match: equal
+        fingerprints, or no tombstone fingerprint for a per-prompt
+        Claude hook id within a short window (see
+        :func:`_verdict_proven_for_re_park`). Anything else fails
+        closed — the tombstone is dropped and the prompt is
+        re-published — so a stale approval can never gate a DIFFERENT
+        question that reused this id. Terminal-side tombstones
+        (``result is None``) skip the check: adopting one only
+        fail-asks, and their producer has no params to fingerprint.
     :returns: The consumed tombstone when one matched this session
         (its ``result`` carries the web verdict to honor, or ``None``
         for a terminal-side resolution), or ``None`` when nothing was
@@ -1250,18 +1290,16 @@ def _consume_pre_resolved_harness_elicitation(
     if tombstone.session_id != session_id:
         _harness_pre_resolved_elicitations[elicitation_id] = tombstone
         return None
-    if tombstone.result is not None and (
-        tombstone.request_fingerprint is None
-        or request_fingerprint is None
-        or tombstone.request_fingerprint != request_fingerprint
+    if tombstone.result is not None and not _verdict_proven_for_re_park(
+        tombstone, elicitation_id, request_fingerprint
     ):
         # A verdict is replayed only on a proven same-question match.
         # A differing fingerprint means the id was reused by a LATER,
-        # different question; a missing fingerprint on either side
-        # means the match cannot be proven (e.g. the gap path found no
-        # valid pending prompt to digest). Both fail closed: drop the
-        # tombstone and let the new prompt be published — the safe cost
-        # is one re-ask, never a stale approval gating a new question.
+        # different question; an unproven match (e.g. the gap path found
+        # no valid pending prompt to digest, for an id that can recur)
+        # fails closed too: drop the tombstone and let the new prompt be
+        # published — the safe cost is one re-ask, never a stale
+        # approval gating a new question.
         return None
     return tombstone
 
@@ -1862,10 +1900,28 @@ async def _apply_liveness_to_items(
         # runner reconnects (see ``_on_runner_connect``'s pending resync).
         if not result.runner_online:
             item.pending_elicitations_count = 0
-            # Background shells end with their runner, which may die without
-            # reporting it; the runner re-reports on reconnect.
-            item.background_work_running = False
-            item.blocked_on = None
+        item.background_work_running, item.blocked_on = _attention_for_runner(
+            not result.runner_online, item.background_work_running, item.blocked_on
+        )
+
+
+def _attention_for_runner(
+    runner_offline: bool, background_work_running: bool, blocked_on: str | None
+) -> tuple[bool, str | None]:
+    """
+    Return a session's background-work flag and terminal block, given its runner.
+
+    Background shells and terminal prompts end with their runner, which may die
+    without reporting it; the runner re-reports both on reconnect.
+
+    :param runner_offline: Whether the session's runner is known to be offline.
+    :param background_work_running: The stored background-work flag.
+    :param blocked_on: The stored terminal-block reason, e.g. ``"permission prompt"``.
+    :returns: ``(False, None)`` for an offline runner, otherwise the stored values.
+    """
+    if runner_offline:
+        return False, None
+    return background_work_running, blocked_on
 
 
 def _targeted_elicitation_event(
@@ -2596,11 +2652,7 @@ def _record_daily_cost(
     """
     if conv is None or delta_usd <= 0:
         return
-    owner = conversation_store.get_session_owner_authority(conv.id)
-    if owner is None and conv.root_conversation_id != conv.id:
-        # Sub-agent: no direct owner grant — fall back to the root session's
-        # owner so sub-agent spend is attributed rather than silently dropped.
-        owner = conversation_store.get_session_owner_authority(conv.root_conversation_id)
+    owner = _daily_cost_owner(conv, conversation_store)
     from omnigent.server.session_hooks import notify_cost_delta
 
     # Also for sessions without an owner grant, such as a single-user server's.
@@ -2612,6 +2664,67 @@ def _record_daily_cost(
 
     with target_account_scope(owner.user_id, owner.generation):
         conversation_store.add_daily_cost(owner.user_id, _utc_day(now_epoch()), delta_usd)
+
+
+def _daily_cost_owner(conv: Conversation, conversation_store: ConversationStore) -> Any:
+    """Return the account a session's spend is attributed to, or ``None``.
+
+    The session owner, falling back to the root session's owner for a
+    sub-agent without its own grant, so sub-agent spend is attributed
+    rather than silently dropped.
+    """
+    owner = conversation_store.get_session_owner_authority(conv.id)
+    if owner is None and conv.root_conversation_id != conv.id:
+        owner = conversation_store.get_session_owner_authority(conv.root_conversation_id)
+    return owner
+
+
+def _set_usage_and_record_daily_cost(
+    session_id: str,
+    conv: Conversation | None,
+    usage: dict[str, Any],
+    delta_usd: float,
+    conversation_store: ConversationStore,
+) -> None:
+    """
+    Persist a session's usage and add its cost growth to the owner's daily rollup.
+
+    Same writes as ``set_session_usage`` followed by :func:`_record_daily_cost`,
+    but in one transaction: each write transaction costs a commit, and on a
+    durable MySQL or PostgreSQL that commit is the largest part of a usage
+    report. The owner is looked up first, outside the transaction, and the
+    cost hooks are notified only once the write has committed.
+
+    :param session_id: The session whose usage is written, e.g. ``"conv_abc"``.
+    :param conv: The session's freshly read row (owner lookup), or ``None``
+        (no daily cost: no owner to attribute to).
+    :param usage: The complete usage dict to persist.
+    :param delta_usd: The report's cost growth in USD; ``<= 0`` records no
+        daily cost (the usage is still written).
+    :param conversation_store: Store for the owner lookup and the write.
+    """
+    priced = conv is not None and delta_usd > 0
+    owner = _daily_cost_owner(conv, conversation_store) if priced else None
+    if owner is None:
+        conversation_store.set_session_usage(session_id, usage)
+    else:
+        from omnigent.db.account_authority import target_account_scope
+        from omnigent.db.utils import now_epoch
+        from omnigent.stores.conversation_store import DailyCostDelta
+
+        with target_account_scope(owner.user_id, owner.generation):
+            conversation_store.set_session_usage(
+                session_id,
+                usage,
+                daily_cost=DailyCostDelta(owner.user_id, _utc_day(now_epoch()), delta_usd),
+            )
+    if priced:
+        from omnigent.server.session_hooks import notify_cost_delta
+
+        # Only after the write: a report that rolled back is sent again from the same baseline,
+        # so notifying it too would count its growth twice. Also for sessions without an owner
+        # grant, such as a single-user server's.
+        notify_cost_delta(conv, owner.user_id if owner is not None else None, delta_usd)
 
 
 HIDE_COST_ENV_VAR = "OMNIGENT_HIDE_COST"
@@ -5967,6 +6080,13 @@ def _truncate_error_message_label(message: str) -> str:
     return f"{summary}{_ELIDED_LOG_LINES_MARKER}{cause_line}"
 
 
+# Failures that stop a turn because its host or runner went away, not because the
+# task failed; the Inbox asks the user to resume these.
+RUN_INTERRUPTION_ERROR_CODES = frozenset(
+    {"runner_disconnected", "runner_interrupted", "session_recovery_failed"}
+)
+
+
 async def _persist_session_status_error_labels(
     session_id: str,
     error: ErrorDetail | None,
@@ -5975,6 +6095,7 @@ async def _persist_session_status_error_labels(
     owner_runner_id: str | None = None,
     agent_name: str | None = None,
     item_id: str | None = None,
+    keep_run_interruption: bool = False,
 ) -> None:
     """
     Persist or clear the reload-visible failure detail for a session status.
@@ -5995,6 +6116,8 @@ async def _persist_session_status_error_labels(
     :param agent_name: Agent responsible for this failure, captured before a rebind.
     :param item_id: Persisted item a ``runner_rejected_event`` failure refers to, so
         a client whose POST answer was lost can match the refusal to its own send.
+    :param keep_run_interruption: Leave the run-interruption marker when clearing,
+        because the runner's return does not show that the turn continued.
     """
     # Structured fields are optional (present only when the runner classified
     # the failure). Always write all keys — empty when absent — because the
@@ -6025,6 +6148,13 @@ async def _persist_session_status_error_labels(
             _LAST_TASK_ERROR_RUNNER_ID_LABEL_KEY: "",
         }
     )
+    if error is not None:
+        interrupted = error.code in RUN_INTERRUPTION_ERROR_CODES
+        updates[RUN_INTERRUPTED_AT_LABEL_KEY] = (
+            updates[_LAST_TASK_ERROR_AT_LABEL_KEY] if interrupted else ""
+        )
+    elif not keep_run_interruption:
+        updates[RUN_INTERRUPTED_AT_LABEL_KEY] = ""
     try:
         await asyncio.to_thread(conversation_store.set_labels, session_id, updates)
     except Exception:  # noqa: BLE001
@@ -7500,6 +7630,7 @@ def _start_managed_launch_task(
     tracker: ManagedLaunchTracker,
     startup: ManagedStartupInputs | None,
     held_runner_id: str | None = None,
+    sandbox_profiles: Any = None,
 ) -> asyncio.Task[None]:
     """
     Run a managed launch in the background, failing saved inputs it can't deliver.
@@ -7517,6 +7648,9 @@ def _start_managed_launch_task(
         server has none.
     :param held_runner_id: The claim a move holds on the session's runner
         while this launch provisions, released if shutdown abandons it.
+    :param sandbox_profiles: The server's sandbox-profile catalog. A session
+        that shutdown hands to its started host is bound with its profile, as
+        the launch's own bind does. ``None`` when profiles are off.
     :returns: The launch task.
     """
     # Read before the launch settles, which forgets a superseded entry.
@@ -7618,13 +7752,68 @@ def _start_managed_launch_task(
             return None
         return lambda: startup.record_launch_failure(session_id, reason, **move_kwargs)
 
+    async def hand_off_to_sandbox_host(conv: Conversation) -> bool:
+        """
+        Bind the session to the host its launch started; return whether it did.
+
+        That host can still connect once this server is gone, and the replica it
+        connects to starts the runner of a bound session whose startup is pending,
+        so a launch only shutdown stopped needn't fail. A launch that already
+        failed has torn its host down. A move keeps its own settlement: its claim
+        and its earlier binding are the move's to settle.
+        """
+        if launch_task not in _shutdown_cancelled_managed_launch_tasks:
+            return False
+        if entry is None or entry.handoff_host is None or entry.error is not None:
+            return False
+        if held_runner_id is not None or conv.archived:
+            return False
+        host_id, workspace = entry.handoff_host
+
+        def bind() -> None:
+            snapshot = (
+                sandbox_profiles.get_session_snapshot(session_id)
+                if sandbox_profiles is not None
+                else None
+            )
+            if snapshot is None:
+                bound = conversation_store.set_host_id(session_id, host_id, workspace)
+            else:
+                conversation_store.bind_profiled_host(session_id, host_id, workspace, snapshot)
+                bound = conversation_store.get_conversation(session_id)
+            if bound is not None:
+                _drop_claude_launch_args_from_another_host(conversation_store, bound)
+
+        try:
+            await asyncio.to_thread(bind)
+        except Exception:  # noqa: BLE001 — failing the launch is still the fallback.
+            _logger.warning(
+                "Shutdown could not hand session %s's managed launch to host %s",
+                session_id,
+                host_id,
+                exc_info=True,
+            )
+            return False
+        entry.host_id = host_id
+        entry.bound.set()
+        _logger.info(
+            "Shutdown handed session %s's managed launch to host %s; the replica the host "
+            "connects to starts its runner",
+            session_id,
+            host_id,
+        )
+        return True
+
     async def record_unbound_launch_failure() -> None:
         # Shutdown gave up on the launch. Bound, the host's replica finishes
-        # it; unbound, no replica can, so fail the saved inputs rather than
-        # leave them pending with nothing to deliver them.
+        # it. Unbound, a host the launch already started takes the session;
+        # otherwise no replica can finish it, so fail the saved inputs rather
+        # than leave them pending with nothing to deliver them.
         assert startup is not None
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is not None and conv.host_id is None:
+            if await hand_off_to_sandbox_host(conv):
+                return
             await startup.record_launch_failure(
                 session_id,
                 "the server shut down before the sandbox finished launching",
@@ -7667,6 +7856,7 @@ def _start_managed_launch_task(
     _unbound_managed_launch_tasks.add(launch_task)
     launch_task.add_done_callback(_managed_launch_tasks.discard)
     launch_task.add_done_callback(_unbound_managed_launch_tasks.discard)
+    launch_task.add_done_callback(_shutdown_cancelled_managed_launch_tasks.discard)
     return launch_task
 
 
@@ -7679,8 +7869,9 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
     belongs to, so its sandbox never serves it and its saved messages are
     never delivered. Once bound, whichever replica the host tunnels to
     starts the runner and delivers them, so only the bind is waited for.
-    A launch still unbound after *drain_s* is cancelled and records itself
-    failed. Cancellation stops the TASK only — an already-provisioned
+    A launch still unbound after *drain_s* is cancelled: one whose host has
+    already started binds the session to that host, and any other records
+    itself failed. Cancellation stops the TASK only — an already-provisioned
     sandbox is reaped by the provider lifetime cap.
 
     :param drain_s: Longest wait for unbound launches, in seconds — the
@@ -7709,6 +7900,7 @@ async def cancel_managed_launch_tasks(drain_s: float = 0.0) -> None:
         )
     tasks = list(_managed_launch_tasks)
     for task in tasks:
+        _shutdown_cancelled_managed_launch_tasks.add(task)
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -8642,7 +8834,12 @@ async def _forward_session_change_to_runner_impl(
 
     event_type = event.get("type")
     try:
-        if event_type in ("interrupt", "cost_approval_popup", "policy_blocked_notice"):
+        if event_type in (
+            "interrupt",
+            "run_in_background",
+            "cost_approval_popup",
+            "policy_blocked_notice",
+        ):
             runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
         else:
             runner_client = await _get_runner_client(session_id, runner_router)
@@ -8946,7 +9143,7 @@ def _build_new_item(
         item_data["startup_options"] = {
             key: value
             for key, value in item_data["startup_options"].items()
-            if key != "factory_level_cap"
+            if key not in {"factory_level_cap", "factory_source_session_id"}
         }
 
     if body.type == "terminal_command":
@@ -9019,6 +9216,14 @@ def _stable_id_reuse_is_exact_retry(
         )
     persisted_payload = persisted.data.model_dump(mode="json", by_alias=True)
     request_payload = item.data.model_dump(mode="json", by_alias=True)
+    # A server stamps the runtime origin and an older or newer one may not, so a
+    # retry must not read as a different body over that stamp alone.
+    if {persisted_payload.get("origin"), request_payload.get("origin")} <= {
+        None,
+        RUNTIME_MESSAGE_ORIGIN,
+    }:
+        persisted_payload.pop("origin", None)
+        request_payload.pop("origin", None)
     return persisted.type == item.type and persisted_payload == request_payload
 
 
@@ -9289,7 +9494,10 @@ async def _dispatch_skill_slash_command_to_runner(
         conversation_store,
     )
 
-    from omnigent.tools.browser_agent_tools import browser_agent_tools_turn_flag
+    from omnigent.tools.browser_agent_tools import (
+        browser_agent_tools_turn_flag,
+        host_chrome_turn_flag,
+    )
 
     runner_body: dict[str, Any] = {
         "type": "message",
@@ -9303,6 +9511,7 @@ async def _dispatch_skill_slash_command_to_runner(
         # the turn when no renderer is subscribed to the session stream.
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
+        **host_chrome_turn_flag(),
         # The forwarded message carries ``meta_content`` — i.e. the
         # META item (persisted_items[1]), not the user-visible item.
         # Hand the runner that id so a cold-cache reload drops the
@@ -10874,7 +11083,7 @@ async def _persist_policy_deny_sentinel(
     import uuid
 
     sentinel = deny_sentinel(reason)
-    agent = agent_store.get(conv.agent_id) if conv.agent_id else None
+    agent = await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
     agent_name = agent.name if agent is not None else conv.agent_id or "policy"
     item = NewConversationItem(
         type="message",
@@ -12635,6 +12844,7 @@ async def _notify_runner_of_bundled_child(
     conversation: Conversation | None = None,
     *,
     conversation_store: ConversationStore | None = None,
+    initializer: RunnerSessionInitializer | None = None,
 ) -> None:
     """
     Notify the inherited runner that a bundled child session exists.
@@ -12656,6 +12866,9 @@ async def _notify_runner_of_bundled_child(
         *conversation* is not given. The read is best-effort like the envelope
         build: the session is already persisted, so a failed read sends the
         id-only body instead of failing the create.
+    :param initializer: The server's session-init coordinator. When given, the
+        notify is recorded as the runner tunnel's setup of the child, so a recovery
+        of the parent's tree joins it instead of resuming the child's first turn.
     :returns: None.
     """
     runner_client = await _get_runner_client(session_id, runner_router)
@@ -12666,6 +12879,7 @@ async def _notify_runner_of_bundled_child(
         "agent_id": agent_id,
         "sub_agent_name": None,
     }
+    enveloped = False
     if conversation is not None or conversation_store is not None:
         try:
             if conversation is None and conversation_store is not None:
@@ -12687,6 +12901,7 @@ async def _notify_runner_of_bundled_child(
                     conversation,
                     conversations=conversation_store,
                 )
+                enveloped = True
         except Exception:  # noqa: BLE001 — must not fail the create, as on the JSON path.
             # The runner falls back to fetching the row.
             _logger.warning(
@@ -12696,8 +12911,13 @@ async def _notify_runner_of_bundled_child(
                 exc_info=True,
             )
     try:
-        await runner_client.post("/v1/sessions", json=body, timeout=10.0)
-    except (httpx.HTTPError, ConnectionError):
+        send = runner_client.post("/v1/sessions", json=body, timeout=10.0)
+        if initializer is None or conversation is None or not enveloped:
+            # An id-only fallback isn't a full setup, so it isn't recorded.
+            await send
+        else:
+            await initializer.record(conversation, runner_client, send)
+    except Exception:  # noqa: BLE001 — the notify is best effort, as on the JSON path.
         _logger.warning(
             "Failed to notify runner about bundled session %s",
             session_id,
@@ -13897,6 +14117,7 @@ __all__ = [
     "_apply_liveness_to_items",
     "_apply_pending_policy_ask_writes",
     "_attachment_disposition",
+    "_attention_for_runner",
     "_authorize_bundled_parent_and_inherit_runner",
     "_await_settled_managed_launch",
     "_background_task_delivery_status",
@@ -14007,6 +14228,7 @@ __all__ = [
     "_persist_external_subagent_start",
     "_persist_native_policy_notice",
     "_persist_policy_deny_sentinel",
+    "_persist_resource_event",
     "_persist_session_status_error_labels",
     "_persist_stored_session_bundle",
     "_pin_claude_permission_launch_args",
@@ -14045,6 +14267,7 @@ __all__ = [
     "_publish_permission_mode",
     "_publish_policy_denied",
     "_publish_policy_deny",
+    "_publish_resource_event",
     "_publish_sandbox_status",
     "_publish_session_created",
     "_publish_session_superseded",
@@ -14087,6 +14310,7 @@ __all__ = [
     "_set_background_work_running",
     "_set_blocked_on",
     "_set_read_state",
+    "_set_usage_and_record_daily_cost",
     "_signal_harness_elicitation_resolved_by_id",
     "_signal_terminal_resolved_harness_elicitation",
     "_spec_config_flag_explicitly_disabled",
