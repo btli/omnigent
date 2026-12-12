@@ -2,3 +2,4 @@
 #
 # PR numbers only. Blank lines and `#` comments are ignored. A listed PR is
 # held out of every ring's composition until removed.
+11185             # Android connection status; conflicts with #8770 + upstream #17399 in MainActivityTest, held out until it's restacked (12-12)
