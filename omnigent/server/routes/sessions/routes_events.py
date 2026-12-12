@@ -7,6 +7,7 @@ import base64
 import binascii
 import contextlib
 import itertools
+import json
 import secrets
 import time
 import weakref
@@ -129,6 +130,7 @@ from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
 )
+from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.routes._auth_helpers import (
@@ -270,6 +272,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_filesystem_attachment_harness,
     _resolve_harness,
     _response_agent_name_from_store,
+    _RunnerForwardResult,
     _session_status_from_cache,
     _set_background_tasks,
     _set_background_work_running,
@@ -476,6 +479,50 @@ def _rejected_reply(item_id: str, reason: str) -> dict[str, Any]:
     ran: it is queued, with its item, and ``rejected`` with the reason, so a sender that
     needs the prompt to run (the composer's /loop first run) doesn't count it as sent."""
     return {"queued": True, "item_id": item_id, "rejected": True, "reason": reason}
+
+
+_PARENT_HAS_NO_RUNNER = "parent_has_no_runner"
+
+
+async def _parent_has_no_runner_to_notify(
+    child: Conversation,
+    runner_result: _RunnerForwardResult | None,
+    conversation_store: ConversationStore,
+) -> bool:
+    """
+    Whether a sub-agent's terminal status has no parent runner to wake.
+
+    The child's runner answers ``missing_parent_inbox`` when it holds no inbox
+    for the parent. If the parent currently has no runner binding, no runner
+    holds that inbox. The status is stored, and the child's runner keeps the
+    result to hand over if the parent's inbox is later created there. A parent
+    bound to a runner may still get its inbox (on another runner, or after
+    re-initialization), so that case stays an error.
+
+    :param child: The sub-agent conversation whose status was forwarded.
+    :param runner_result: The child's runner's answer, or ``None`` if unreached.
+    :param conversation_store: Store used to read the parent's binding.
+    :returns: ``True`` only for a ``missing_parent_inbox`` answer about a
+        parent with no runner binding.
+    """
+    if runner_result is None or runner_result.status_code != 503:
+        return False
+    try:
+        answer = json.loads(runner_result.body)
+    except ValueError:
+        return False
+    if (
+        not isinstance(answer, dict)
+        or answer.get("error") != "subagent_delivery_not_confirmed"
+        or answer.get("reason") != "missing_parent_inbox"
+        or child.parent_conversation_id is None
+    ):
+        return False
+    # Only the binding is needed, so skip the parent's labels.
+    parent = await asyncio.to_thread(
+        conversation_store.get_conversation, child.parent_conversation_id, label_keys=()
+    )
+    return parent is not None and parent.runner_id is None
 
 
 def _event_body_too_large() -> HTTPException:
@@ -1231,7 +1278,11 @@ def register_events_routes(
                 )
                 if target is not None and target.project_id:
                     project = await asyncio.to_thread(factory.project, target.project_id)
-            if factory is not None and project is not None and factory.project_active(project):
+            if (
+                factory is not None
+                and project is not None
+                and await asyncio.to_thread(factory.project_active, project)
+            ):
                 source = await asyncio.to_thread(
                     conversation_store.get_conversation, request.factory_source_session_id
                 )
@@ -1852,7 +1903,11 @@ def register_events_routes(
                 key in source.labels for key in (TURN_LEVEL_CAP_LABEL, FORWARDED_INPUT_CAP_LABEL)
             )
             if factory_message_actor is not None or context is not None or capped_project_relay:
-                from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+                from omnigent.server.factory_turn_cap import (
+                    cap_not_preserved,
+                    effective_level_cap,
+                    enabled,
+                )
 
                 caps_enabled = enabled(request.app, user_id)
                 forwarding_cap = effective_level_cap(source.labels, forwarded=caps_enabled)
@@ -1863,9 +1918,7 @@ def register_events_routes(
                         else LEVEL_EDIT
                     )
                 if forwarding_cap is not None and not caps_enabled:
-                    raise OmnigentError(
-                        "The source session's cap cannot be preserved", code=ErrorCode.FORBIDDEN
-                    )
+                    raise cap_not_preserved()
             body = orchestration_message(source.id, body.data.get("message"), context=context)
         native_shell_authorized = False
         if (
@@ -2157,9 +2210,14 @@ def register_events_routes(
             recoverer = getattr(request.app.state, "host_session_recoverer", None)
             if recoverer is not None:
                 await asyncio.to_thread(recoverer.stop_recovery, conv, only_pending=True)
-            if startup is not None and await startup.retry(session_id):
-                await startup.deliver_pending(request.app, session_id)
-                return {**result, "queued": True}
+            if startup is not None:
+                retried = await startup.retry(session_id)
+                if retried.changed or (
+                    retried.waiting
+                    and request.app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY)
+                ):
+                    await startup.deliver_pending(request.app, session_id)
+                    return {**result, "queued": True}
             return result
         # Refuse input the session's saved provider can't serve before saving it.
         if (
@@ -3539,6 +3597,25 @@ def register_events_routes(
                     )
                     if recovered is not None:
                         runner_result = recovered
+                if await _parent_has_no_runner_to_notify(conv, runner_result, conversation_store):
+                    # The status is stored above; the child's runner keeps the result.
+                    _logger.info(
+                        "Sub-agent %s finished; its parent %s has no runner to notify",
+                        session_id,
+                        conv.parent_conversation_id,
+                        extra=debug_event(
+                            "subagent_status_parent_not_notified",
+                            session_id=session_id,
+                            parent_session_id=conv.parent_conversation_id,
+                            status=status,
+                            reason=_PARENT_HAS_NO_RUNNER,
+                        ),
+                    )
+                    return {
+                        "queued": False,
+                        "parent_notified": False,
+                        "reason": _PARENT_HAS_NO_RUNNER,
+                    }
                 _require_external_status_forward(
                     session_id,
                     status,
