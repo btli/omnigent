@@ -79,3 +79,44 @@ def test_new_open_pr_skip_is_not_classified_as_new_pin():
     )
 
     assert result == {"regressions": [], "new_pins": [], "skipped_pins": []}
+
+
+def test_branch_extras_tracked_independently_without_none_collision():
+    previous = {
+        "applied": [
+            {
+                "pr": None,
+                "branch": "pin/first",
+                "source": "extra-branch",
+                "rerere_paths": ["a.py"],
+            },
+            {"pr": None, "branch": "pin/second", "source": "extra-branch"},
+        ],
+        "skipped": [],
+    }
+    regressed = {
+        "pr": None,
+        "branch": "pin/first",
+        "source": "extra-branch",
+        "conflict_paths": ["a.py"],
+    }
+    brand_new = {
+        "pr": None,
+        "branch": "pin/third",
+        "source": "extra-branch",
+        "conflict_paths": ["c.py"],
+    }
+
+    result = compare_reports(
+        previous,
+        {
+            "applied": [{"pr": None, "branch": "pin/second", "source": "extra-branch"}],
+            "skipped": [regressed, brand_new],
+        },
+    )
+
+    assert result == {
+        "regressions": [{"pr": None, "previous_rerere_paths": ["a.py"], "current": regressed}],
+        "new_pins": [{"pr": None, "current": brand_new}],
+        "skipped_pins": [regressed, brand_new],
+    }

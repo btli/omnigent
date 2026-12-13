@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import ast
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -146,6 +147,13 @@ def merge_re(ring: Ring = STAGING) -> re.Pattern[str]:
 def branch_merge_re(ring: Ring = STAGING) -> re.Pattern[str]:
     return re.compile(
         re.escape(ring.merge_subject_prefix) + r": merge branch (.+) \((.+) @ ([0-9a-f]{12})\)"
+    )
+
+
+def auto_join_re(ring: Ring = STAGING) -> re.Pattern[str]:
+    return re.compile(
+        re.escape(ring.merge_subject_prefix)
+        + r": (?:auto-join alembic heads [0-9a-f]{12}|preserve auto-joined alembic heads)"
     )
 
 
@@ -465,6 +473,17 @@ def sync_main(cwd: str | Path, upstream: str = "upstream", fork: str = "origin")
         candidate = git(cwd, "rev-parse", "HEAD").stdout.strip()
         if candidate == base_sha:
             return candidate
+        # Keep fork main at a single Alembic head whenever upstream introduces
+        # a new migration alongside the fork's published ring head, so neither
+        # test-composer nor staging composition fails on multiple heads.
+        joined = auto_join_migration_heads(
+            cwd,
+            subject_prefix="chore(rings)",
+            subject_suffix=" [skip ci]",
+            ident_args=commit_ident(STAGING),
+        )
+        if joined:
+            candidate = git(cwd, "rev-parse", "HEAD").stdout.strip()
         # The explicit lease guards the race; ancestry forbids rewriting main.
         assert_descendant(cwd, base_sha, candidate)
         push = git(
@@ -773,12 +792,30 @@ def merge_prs(
                 )
                 retried = False
                 if rescued:
-                    retry = git(cwd, "merge", "--no-ff", "--no-commit", "--", rescued, check=False)
+                    retry = git(
+                        cwd,
+                        "-c",
+                        "rerere.enabled=true",
+                        "merge",
+                        "--no-ff",
+                        "--no-commit",
+                        "--",
+                        rescued,
+                        check=False,
+                    )
                     if _is_git_lock_failure(retry.stderr):
                         raise GitLockError(
                             f"merge of {what} failed on a Git lock: {retry.stderr.strip()}"
                         )
-                    retried = retry.returncode == 0
+                    if retry.returncode == 0:
+                        retried = True
+                    elif git(cwd, "ls-files", "-u").stdout.strip():
+                        retry_paths = conflict_paths(cwd)
+                        retry_resolved = _rerere_resolved_paths(cwd, retry_paths)
+                        if retry_resolved is not None:
+                            git(cwd, "add", "--", *retry_resolved)
+                            rerere_paths = retry_resolved
+                            retried = True
                 if not retried:
                     if rescued and git(cwd, "ls-files", "-u").stdout.strip():
                         git(cwd, "merge", "--abort")
@@ -847,10 +884,13 @@ def composition_of(
         return None
     pr_re = merge_re(ring)
     br_re = branch_merge_re(ring)
+    aj_re = auto_join_re(ring)
     merges: dict[int | str, tuple[str, str]] = {}
     out = git(cwd, "log", "--first-parent", "--format=%H%x09%s", sha).stdout
     for line in out.splitlines():
         commit, _, subject = line.partition("\t")
+        if aj_re.fullmatch(subject):
+            continue
         if ring == STAGING and re.fullmatch(r"staging: merge upstream [0-9a-f]{12}", subject):
             merges["upstream"] = ("upstream/main", subject.rsplit(" ", 1)[1])
             continue
@@ -1002,6 +1042,7 @@ def assert_production_identity(
 # Alembic migrations live here; a composition that touches (or drops) a file
 # under this prefix must not auto-promote to production (locked decision 11).
 MIGRATIONS_PATH_PREFIX = "omnigent/db/migrations/versions/"
+AUTO_JOIN_FILENAME_SUFFIX = "_auto_join_ring_heads.py"
 
 # A composed-but-unverified candidate parks here while a job that holds no
 # secrets builds it. Outside refs/heads and refs/tags so nothing consumes it
@@ -1009,53 +1050,66 @@ MIGRATIONS_PATH_PREFIX = "omnigent/db/migrations/versions/"
 CANDIDATE_REF_PREFIX = "refs/personal-staging/candidates/"
 
 
-def assert_migration_graph(cwd: str | Path, candidate_sha: str) -> None:
-    """Check literal Alembic metadata without importing untrusted candidate code."""
+def _parse_migration_metadata(
+    source: str, path: str
+) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    """Parse revision, down_revision, and depends_on from literal AST only."""
+    values: dict[str, object] = {}
+    try:
+        tree = ast.parse(source)
+        for node in tree.body:
+            targets = (
+                node.targets
+                if isinstance(node, ast.Assign)
+                else [node.target]
+                if isinstance(node, ast.AnnAssign)
+                else []
+            )
+            for target in targets:
+                if isinstance(target, ast.Name) and target.id in {
+                    "revision",
+                    "down_revision",
+                    "depends_on",
+                }:
+                    values[target.id] = ast.literal_eval(node.value)
+        revision = values["revision"]
+        if not isinstance(revision, str) or not revision:
+            raise ValueError("revision must be a nonempty string")
+        parsed: dict[str, tuple[str, ...]] = {}
+        for field in ("down_revision", "depends_on"):
+            value = values.get(field)
+            refs = () if value is None else (value,) if isinstance(value, str) else value
+            if not isinstance(refs, (tuple, list)) or any(
+                not isinstance(ref, str) or not ref for ref in refs
+            ):
+                raise ValueError(f"invalid {field}")
+            parsed[field] = tuple(refs)
+    except (SyntaxError, ValueError, TypeError, KeyError) as error:
+        raise StageError(f"invalid migration revision metadata in {path}: {error}") from error
+    return revision, parsed["down_revision"], parsed["depends_on"]
+
+
+def _inspect_migration_graph(
+    cwd: str | Path, candidate_sha: str
+) -> tuple[dict[str, tuple[str, ...]], list[str], list[str]]:
+    """Validate structural DAG invariants and return ``(graph, roots, heads)``."""
     paths = git(cwd, "ls-tree", "-r", "--name-only", candidate_sha, MIGRATIONS_PATH_PREFIX)
     graph: dict[str, tuple[str, ...]] = {}
     parents: set[str] = set()
+    roots: list[str] = []
     for path in paths.stdout.splitlines():
         if not path.endswith(".py") or path.endswith("/__init__.py"):
             continue
-        values = {}
-        try:
-            tree = ast.parse(git(cwd, "show", f"{candidate_sha}:{path}").stdout)
-            for node in tree.body:
-                targets = (
-                    node.targets
-                    if isinstance(node, ast.Assign)
-                    else [node.target]
-                    if isinstance(node, ast.AnnAssign)
-                    else []
-                )
-                for target in targets:
-                    if isinstance(target, ast.Name) and target.id in {
-                        "revision",
-                        "down_revision",
-                        "depends_on",
-                    }:
-                        values[target.id] = ast.literal_eval(node.value)
-            revision = values["revision"]
-            if not isinstance(revision, str) or not revision:
-                raise ValueError("revision must be a nonempty string")
-            links = []
-            for field in ("down_revision", "depends_on"):
-                value = values.get(field)
-                refs = () if value is None else (value,) if isinstance(value, str) else value
-                if not isinstance(refs, (tuple, list)) or any(
-                    not isinstance(ref, str) or not ref for ref in refs
-                ):
-                    raise ValueError(f"invalid {field}")
-                if field == "down_revision":
-                    parents.update(refs)
-                links.extend(refs)
-        except (SyntaxError, ValueError, TypeError, KeyError) as error:
-            raise StageError(f"invalid migration revision metadata in {path}: {error}") from error
+        source = git(cwd, "show", f"{candidate_sha}:{path}").stdout
+        revision, down_refs, depends_refs = _parse_migration_metadata(source, path)
         if revision in graph:
             raise StageError(f"duplicate migration revision: {revision}")
-        graph[revision] = tuple(links)
+        if not down_refs:
+            roots.append(revision)
+        parents.update(down_refs)
+        graph[revision] = (*down_refs, *depends_refs)
     if not graph:
-        return
+        return graph, [], []
     missing = {parent for links in graph.values() for parent in links} - graph.keys()
     if missing:
         raise StageError(f"migration graph has missing parents: {', '.join(sorted(missing))}")
@@ -1075,9 +1129,170 @@ def assert_migration_graph(cwd: str | Path, candidate_sha: str) -> None:
 
     for revision in graph:
         visit(revision)
-    heads = graph.keys() - parents
+    heads = sorted(graph.keys() - parents)
+    return graph, sorted(roots), heads
+
+
+def _deterministic_merge_revision_id(heads: list[str], existing: set[str]) -> str:
+    """Return a collision-free 12-hex Alembic revision ID for *heads*."""
+    seed = "ring-auto-join:" + ",".join(sorted(heads))
+    attempt = 0
+    while True:
+        payload = seed if attempt == 0 else f"{seed}:{attempt}"
+        candidate = hashlib.sha256(payload.encode()).hexdigest()[:12]
+        if candidate not in existing:
+            return candidate
+        attempt += 1
+
+
+def _render_auto_join_migration(revision: str, heads: list[str]) -> str:
+    """Render a deterministic no-op Alembic merge migration file."""
+    ordered = sorted(heads)
+    revises = ", ".join(ordered)
+    parents_tuple = ", ".join(f'"{rev}"' for rev in ordered)
+    return (
+        f'"""Auto-join diverging ring migration heads.\n'
+        f"\n"
+        f"Revision ID: {revision}\n"
+        f"Revises: {revises}\n"
+        f'"""\n'
+        f"\n"
+        f"from __future__ import annotations\n"
+        f"\n"
+        f"from collections.abc import Sequence\n"
+        f"\n"
+        f'revision: str = "{revision}"\n'
+        f"down_revision: str | Sequence[str] | None = ({parents_tuple})\n"
+        f"branch_labels: str | Sequence[str] | None = None\n"
+        f"depends_on: str | Sequence[str] | None = None\n"
+        f"\n"
+        f"\n"
+        f"def upgrade() -> None:\n"
+        f'    """Join the migration branches without additional DDL."""\n'
+        f"\n"
+        f"\n"
+        f"def downgrade() -> None:\n"
+        f'    """Split the migration branches without additional DDL."""\n'
+    )
+
+
+def _preserve_prior_auto_joins(
+    cwd: str | Path, prev_pin_sha: str | None, existing_revisions: set[str]
+) -> list[str]:
+    """Carry forward previously-published auto-join files whose parents exist.
+
+    Keeps staging's migration history strictly append-only across compositions
+    even when a prior auto-join lived only on ``staging`` and not yet on
+    ``main``.
+    """
+    if not prev_pin_sha:
+        return []
+    prev_paths = git(cwd, "ls-tree", "-r", "--name-only", prev_pin_sha, MIGRATIONS_PATH_PREFIX)
+    candidates: list[tuple[str, str, tuple[str, ...], str]] = []
+    for path in sorted(prev_paths.stdout.splitlines()):
+        if not path.endswith(AUTO_JOIN_FILENAME_SUFFIX):
+            continue
+        if (Path(cwd) / path).exists():
+            continue
+        source = git(cwd, "show", f"{prev_pin_sha}:{path}").stdout
+        rev, down_refs, _ = _parse_migration_metadata(source, path)
+        candidates.append((path, rev, down_refs, source))
+    if not candidates:
+        return []
+    known = set(existing_revisions)
+    restored: list[str] = []
+    progressed = True
+    while progressed:
+        progressed = False
+        remaining = []
+        for item in candidates:
+            path, rev, down_refs, source = item
+            if rev in known:
+                continue
+            if down_refs and all(parent in known for parent in down_refs):
+                dest = Path(cwd) / path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(source)
+                git(cwd, "add", "--", path)
+                known.add(rev)
+                restored.append(path)
+                progressed = True
+            else:
+                remaining.append(item)
+        candidates = remaining
+    return restored
+
+
+def auto_join_migration_heads(
+    cwd: str | Path,
+    *,
+    subject_prefix: str,
+    ident_args: list[str],
+    prev_pin_sha: str | None = None,
+    subject_suffix: str = "",
+) -> dict | None:
+    """Synthesize a deterministic Alembic merge revision when valid branches diverge.
+
+    Never joins disconnected roots (``len(roots) > 1``) or repairs missing
+    parents, duplicates, or cycles — those still fail loud in
+    :func:`assert_migration_graph`.
+    """
+    head_sha = git(cwd, "rev-parse", "HEAD").stdout.strip()
+    graph, _, _ = _inspect_migration_graph(cwd, head_sha)
+    if not graph:
+        return None
+    preserved = _preserve_prior_auto_joins(cwd, prev_pin_sha, set(graph.keys()))
+    if preserved:
+        # Re-read the graph including restored auto-join files from the index
+        # by writing a temporary tree object without mutating HEAD yet.
+        tree_sha = git(cwd, "write-tree").stdout.strip()
+        graph, roots, heads = _inspect_migration_graph(cwd, tree_sha)
+    else:
+        _, roots, heads = _inspect_migration_graph(cwd, head_sha)
+
+    if len(roots) != 1:
+        # Orphan migration with down_revision=None: let assert_migration_graph fail loud.
+        if preserved:
+            git(cwd, "reset", "--hard", head_sha)
+        return None
+
+    created_rev: str | None = None
+    created_path: str | None = None
+    created_parents: list[str] = []
+    if len(heads) > 1:
+        created_rev = _deterministic_merge_revision_id(heads, set(graph.keys()))
+        created_parents = sorted(heads)
+        created_path = f"{MIGRATIONS_PATH_PREFIX}{created_rev}{AUTO_JOIN_FILENAME_SUFFIX}"
+        dest = Path(cwd) / created_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(_render_auto_join_migration(created_rev, created_parents))
+        git(cwd, "add", "--", created_path)
+
+    if not preserved and created_rev is None:
+        return None
+
+    when = git(cwd, "show", "-s", "--format=%cI", head_sha).stdout.strip()
+    env = {**os.environ, "GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when}
+    final_head = created_rev if created_rev is not None else heads[0]
+    subject = f"{subject_prefix}: auto-join alembic heads {final_head}{subject_suffix}"
+    git(cwd, *ident_args, "commit", "--no-verify", "-m", subject, env=env)
+    return {
+        **(
+            {"revision": created_rev, "parents": created_parents, "path": created_path}
+            if created_rev
+            else {}
+        ),
+        **({"preserved": preserved} if preserved else {}),
+    }
+
+
+def assert_migration_graph(cwd: str | Path, candidate_sha: str) -> None:
+    """Check literal Alembic metadata without importing untrusted candidate code."""
+    graph, _, heads = _inspect_migration_graph(cwd, candidate_sha)
+    if not graph:
+        return
     if len(heads) != 1:
-        raise StageError(f"migration graph must have one head; found heads: {sorted(heads)}")
+        raise StageError(f"migration graph must have one head; found heads: {heads}")
 
 
 def assert_migration_history(
@@ -1244,7 +1459,9 @@ def publish_candidate(
         )
     assert_migration_graph(cwd, staging_sha)
     base_fields = {
-        key: report[key] for key in ("base_sha", "upstream_sha", "entry_zero") if key in report
+        key: report[key]
+        for key in ("base_sha", "upstream_sha", "entry_zero", "auto_joined_migrations")
+        if key in report
     }
     return publish_pin(
         cwd,
@@ -1334,6 +1551,17 @@ def stage(
     )
     if prev_pin_sha:
         git(cwd, "fetch", fork, prev_pin_sha)
+    auto_joined: dict | None = None
+    if ring == STAGING and not blocked and not infrastructure_error:
+        auto_joined = auto_join_migration_heads(
+            cwd,
+            subject_prefix=ring.merge_subject_prefix,
+            ident_args=commit_ident(ring),
+            prev_pin_sha=prev_pin_sha,
+        )
+        if auto_joined:
+            staging_sha = git(cwd, "rev-parse", "HEAD").stdout.strip()
+            base_fields["auto_joined_migrations"] = auto_joined
     assert_migration_history(cwd, staging_sha, prev_pin_sha)
     assert_migration_graph(cwd, staging_sha)
 
@@ -1479,16 +1707,30 @@ def _summary_base_rows(report: dict) -> list[str]:
         rows.append(f"| Fork main base | `{report['base_sha']}` |")
     if report.get("entry_zero"):
         rows.append(f"| Entry zero | `{report['entry_zero']['oid']}` |")
+    joined = report.get("auto_joined_migrations")
+    if joined and joined.get("revision"):
+        parents = ", ".join(f"`{p}`" for p in joined.get("parents", []))
+        rows.append(f"| Auto-joined Alembic head | `{joined['revision']}` (from {parents}) |")
     return rows
 
 
 def notes(report: dict, signed: bool, ring: Ring = STAGING) -> str:
+    joined = report.get("auto_joined_migrations")
+    joined_line = (
+        [
+            f"- Auto-joined Alembic head: `{joined['revision']}` "
+            f"(from {', '.join(f'`{p}`' for p in joined.get('parents', []))})"
+        ]
+        if joined and joined.get("revision")
+        else []
+    )
     lines = [
         f"Nightly personal {ring.name} ring for {report['date']} (UTC).",
         "",
         f"- Upstream main: `{report['upstream_sha']}`",
         *([f"- Fork main base: `{report['base_sha']}`"] if report.get("base_sha") else []),
         *([f"- Entry zero: `{report['entry_zero']['oid']}`"] if report.get("entry_zero") else []),
+        *joined_line,
         f"- {ring.name.capitalize()} commit: `{report['staging_sha']}`",
         *([f"- Dev tag: `{report['dev_tag']}`"] if report.get("dev_tag") else []),
         "",

@@ -176,7 +176,7 @@ jobs:
             >> "$GITHUB_OUTPUT"
           {
             echo "failed_count=$(jq '.skipped | length' merge-report.json)"
-            echo "failed_prs=$(jq -r '[.skipped[].pr | select(type == "number")] | .[:10] | map("#\(.)") | join(" ")' merge-report.json)"
+            echo "failed_prs=$(jq -r '[.skipped[] | if (.pr | type) == "number" then "#\(.pr)" else "branch:\(.branch // "unknown")" end] | .[:10] | join(" ")' merge-report.json)"
           } >> "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/composition-report.md" >> "$GITHUB_STEP_SUMMARY"
 

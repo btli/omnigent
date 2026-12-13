@@ -8,32 +8,43 @@ from pathlib import Path
 from typing import Any
 
 
+def _entry_key(entry: dict[str, Any]) -> int | str:
+    """Unique identity for both PR entries and ``branch:`` extra entries."""
+    pr = entry.get("pr")
+    if pr is not None:
+        return pr
+    return f"branch:{entry.get('branch', '')}"
+
+
 def compare_reports(
     previous: dict[str, Any], current: dict[str, Any]
 ) -> dict[str, list[dict[str, Any]]]:
     """Return new regression edges and the current skipped-pin level."""
-    previously_applied = {entry["pr"]: entry for entry in previous.get("applied", [])}
+    previously_applied = {_entry_key(entry): entry for entry in previous.get("applied", [])}
     previously_seen = {
-        entry["pr"] for section in ("applied", "skipped") for entry in previous.get(section, [])
+        _entry_key(entry)
+        for section in ("applied", "skipped")
+        for entry in previous.get(section, [])
     }
 
     regressions = []
     new_pins = []
     skipped_pins = []
     for entry in current.get("skipped", []):
-        pr = entry["pr"]
-        is_extra = entry.get("source") == "extra"
+        key = _entry_key(entry)
+        pr = entry.get("pr")
+        is_extra = entry.get("source") in ("extra", "extra-branch")
         if is_extra:
             skipped_pins.append(entry)
-        if pr in previously_applied:
+        if key in previously_applied:
             regressions.append(
                 {
                     "pr": pr,
-                    "previous_rerere_paths": previously_applied[pr].get("rerere_paths", []),
+                    "previous_rerere_paths": previously_applied[key].get("rerere_paths", []),
                     "current": entry,
                 }
             )
-        if is_extra and pr not in previously_seen:
+        if is_extra and key not in previously_seen:
             new_pins.append({"pr": pr, "current": entry})
 
     return {"regressions": regressions, "new_pins": new_pins, "skipped_pins": skipped_pins}
