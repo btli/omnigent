@@ -60,6 +60,7 @@ from omnigent.entities.conversation import (
 )
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.harness_aliases import is_native_harness
 from omnigent.harness_availability import (
     HARNESS_BINARY_MISSING,
     HARNESS_CLI_UNRESPONSIVE,
@@ -424,6 +425,7 @@ from omnigent.server.sandbox_profile_launch import (
     record_profile,
     saved_profile,
 )
+from omnigent.server.scheduled import session_triggers
 from omnigent.server.schemas import (
     AgentCost,
     BackgroundTaskInfo,
@@ -462,6 +464,7 @@ from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
+    awaits_saved_echo,
     restore_pending_inputs,
     session_inputs,
     wake_startup_worker,
@@ -1368,6 +1371,7 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
     :returns: A copy with the pin and sandbox-repo families collapsed to their
         canonical bare keys.
     """
+    from omnigent.server.startup_inputs import SENT_AT_LABEL
     from omnigent.stores.conversation_store import (
         FAMILY_PIN_LABEL_PREFIX,
         LOOP_TIMER_LABEL_PREFIX,
@@ -1383,6 +1387,8 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
         if not k.startswith(FAMILY_PIN_LABEL_PREFIX)
         # Server-owned and per user: a client copying its labels must never carry one.
         and not k.startswith(LOOP_TIMER_LABEL_PREFIX)
+        # The drain's send time; a native /clear snapshot must not carry it into a create.
+        and k != SENT_AT_LABEL
         and not k.startswith(PROFILE_LABEL_PREFIX)
         and k != PINNED_LABEL_KEY
         and not k.startswith(f"{PINNED_LABEL_KEY}.")
@@ -2116,6 +2122,8 @@ def _accumulate_session_usage(
     resp_obj: dict[str, Any],
     session_id: str,
     conversation_store: ConversationStore,
+    *,
+    conversation: Conversation | None = None,
 ) -> float | None:
     """
     Increment the session's cumulative token counters from a terminal
@@ -2146,6 +2154,7 @@ def _accumulate_session_usage(
         e.g. ``"conv_abc123"``.
     :param conversation_store: Store for reading and writing
         the ``session_usage`` column.
+    :param conversation: The session as the relay hop already read it, for pricing.
     :returns: The session's cumulative priced cost in USD after this
         update (for the caller to broadcast on a ``session.usage``
         event), or ``None`` when the session is unpriced or carries no
@@ -2171,7 +2180,7 @@ def _accumulate_session_usage(
     # Load conversation metadata for pricing only (NOT for reading session_usage —
     # the atomic increment_session_usage call below handles that separately to
     # avoid the read-modify-write race).
-    conv = conversation_store.get_conversation(session_id)
+    conv = conversation or conversation_store.get_conversation(session_id)
 
     # Compute cost delta if pricing is available for the model. Resolve
     # the model to price with, most-specific first:
@@ -3714,6 +3723,7 @@ async def _persist_external_conversation_item(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    saved_echo_waits: bool = False,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3740,6 +3750,7 @@ async def _persist_external_conversation_item(
             enabled=enabled,
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
+            saved_echo_waits=saved_echo_waits,
         )
     )
     try:
@@ -3779,6 +3790,7 @@ async def _persist_external_conversation_item_serialized(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    saved_echo_waits: bool = False,
 ) -> str:
     """
     Run :func:`_persist_external_conversation_item_unlocked` under the mirror lock.
@@ -3796,6 +3808,7 @@ async def _persist_external_conversation_item_serialized(
             enabled=enabled,
             on_direct_input=on_direct_input,
             on_input_receipt=on_input_receipt,
+            saved_echo_waits=saved_echo_waits,
         )
 
 
@@ -3809,6 +3822,7 @@ async def _persist_external_conversation_item_unlocked(
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
     on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
+    saved_echo_waits: bool = False,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3858,8 +3872,13 @@ async def _persist_external_conversation_item_unlocked(
         existing = await asyncio.to_thread(conversation_store.get_item, session_id, item.stable_id)
         if existing is not None:
             return existing.id
+    # Saved inputs as this event loaded them; a session without the label has none.
+    saved_inputs: dict[str, ConversationItem] = {}
     if drains_pending_inputs and STARTUP_LABEL in conv.labels:
-        await restore_pending_inputs(conversation_store, session_id)
+        saved_inputs = {
+            saved.id: saved
+            for saved in await restore_pending_inputs(conversation_store, session_id)
+        }
     # A native user message round-tripping back from the transcript:
     # drain its optimistic pending-input entry and fold the entry's file
     # blocks (image / file) into the item BEFORE persisting. The transcript
@@ -3903,9 +3922,16 @@ async def _persist_external_conversation_item_unlocked(
             # pending match is evidence of a web submission; preserve others.
             held_older = [*matched.skipped, *matched.uncertain]
         elif item.stable_id is not None or _is_kiro_native_session(conv):
+            # With saved-message delivery, a saved input still awaiting its own echo stays queued.
+            awaiting_echo, missing = (
+                _split_saved_echo_waits(saved_inputs, matched.skipped)
+                if saved_echo_waits
+                else ([], matched.skipped)
+            )
             skipped_pending = [
-                pending_inputs.classify_missing_native_record(entry) for entry in matched.skipped
+                pending_inputs.classify_missing_native_record(entry) for entry in missing
             ]
+            held_older = awaiting_echo
             # Jumped-over entries that a positional drain may already have
             # settled: drained without an undelivered record.
             uncertain_pending = matched.uncertain
@@ -4674,6 +4700,19 @@ def _release_drained_inputs(
     for entry in entries:
         if entry is not None:
             pending_inputs.release(session_id, entry)
+
+
+def _split_saved_echo_waits(
+    saved_inputs: dict[str, ConversationItem],
+    entries: list[pending_inputs.DrainedInput],
+) -> tuple[list[pending_inputs.DrainedInput], list[pending_inputs.DrainedInput]]:
+    """Split jumped-over entries into saved inputs awaiting their echo, and the rest."""
+    awaiting: list[pending_inputs.DrainedInput] = []
+    others: list[pending_inputs.DrainedInput] = []
+    for entry in entries:
+        saved = saved_inputs.get(entry.stable_id) if entry.stable_id is not None else None
+        (awaiting if awaits_saved_echo(saved) else others).append(entry)
+    return awaiting, others
 
 
 def _build_skipped_native_items(
@@ -7745,7 +7784,11 @@ class _NativeTerminalCheck:
     lookup finds none (no agent, or a failed read), the next check asks again.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, agent: Agent | None = None) -> None:
+        """
+        :param agent: The bound agent row when the caller already holds it.
+        """
+        self._agent = agent
         self._key: tuple[str | None, ...] | None = None
         self._native = False
 
@@ -7764,7 +7807,7 @@ class _NativeTerminalCheck:
             return native_coding_agent_for_harness(conv.harness_override) is not None
         key = (wrapper, conv.harness_override, conv.agent_id, conv.sub_agent_name)
         if key != self._key:
-            harness = await asyncio.to_thread(_resolve_harness, conv)
+            harness = await asyncio.to_thread(_resolve_harness, conv, agent=self._agent)
             native = native_coding_agent_for_harness(harness) is not None
             if harness is None:
                 return native
@@ -8723,11 +8766,54 @@ def _opens_codex_side_chat(harness: str | None, body: SessionEventInput) -> bool
     )
 
 
+async def _report_runner_turn_completed(
+    session_id: str,
+    response: object,
+    conversation_store: ConversationStore,
+    conversation: Conversation | None = None,
+) -> Conversation | None:
+    """Report a finished turn of a harness the runner drives to session triggers.
+
+    A native harness's ``response.completed`` only acknowledges that the prompt
+    reached its terminal; its forwarder's ``external_session_status`` reports the
+    turn's end instead.
+
+    :param session_id: Session whose turn completed, e.g. ``"conv_abc"``.
+    :param response: The event's ``response`` object, whose ``id`` keys the occurrence.
+    :param conversation_store: Store read for the session's harness.
+    :param conversation: The session as this relay hop already read it, if it did.
+    :returns: The session as read here, for the rest of the hop to reuse.
+    """
+    if not session_triggers.enabled():
+        return conversation
+    conv = conversation
+    try:
+        conv = conv or await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None or is_native_harness(await asyncio.to_thread(_native_pane_harness, conv)):
+            return conv
+    except Exception:  # noqa: BLE001 — a read error must not kill the relay
+        # An automation hearing of the turn is optional; the relay must keep streaming.
+        _logger.warning(
+            "Could not report a finished turn of session=%s to session triggers",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        return conv
+    raw_id = response.get("id") if isinstance(response, dict) else None
+    response_id = raw_id if isinstance(raw_id, str) and raw_id else None
+    session_triggers.notify(
+        "turn.completed", session_id, occurrence=response_id, conversation=conv
+    )
+    return conv
+
+
 def _native_pane_harness(
     conv: Conversation,
     *,
     agent_store: AgentStore | None = None,
     agent_cache: AgentCache | None = None,
+    agent: Agent | None = None,
 ) -> str | None:
     """The native harness a pane actually runs, past the ``"auto"`` sentinel.
 
@@ -8740,10 +8826,11 @@ def _native_pane_harness(
     :param conv: Conversation row for the native session.
     :param agent_store: Optional agent store for resolving the bound spec.
     :param agent_cache: Optional cache for loading the bound spec.
+    :param agent: The bound agent row when the caller already holds it.
     :returns: The canonical native harness, e.g. ``"claude-native"``, or
         ``None`` when it cannot be resolved.
     """
-    harness = _resolve_harness(conv, agent_store=agent_store, agent_cache=agent_cache)
+    harness = _resolve_harness(conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent)
     if harness is not None and harness != "auto":
         return harness
     native = _native_coding_agent_for_session(conv)
@@ -11416,7 +11503,10 @@ async def _relay_runner_stream_once(
                         or bool(event.get("blocked_on"))
                         or (status == "idle" and event.get("turn_completed") is True)
                     )
-                    if terminal_turn or blocked_turn or evt_type == "response.in_progress":
+                    # Without a recovery integration there is nothing to record, so skip the hop.
+                    if (
+                        terminal_turn or blocked_turn or evt_type == "response.in_progress"
+                    ) and session_live_state.records_recovery_turns(conversation_store):
                         await asyncio.to_thread(
                             session_live_state.record_recovery_turn,
                             conversation_store,
@@ -11840,6 +11930,13 @@ async def _relay_runner_stream_once(
                                 session_id,
                                 conversation_store,
                             )
+                    if evt_type == "response.completed":
+                        terminal_snapshot = await _report_runner_turn_completed(
+                            session_id,
+                            event.get("response"),
+                            conversation_store,
+                            conversation=terminal_snapshot,
+                        )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         # Persist every terminal turn's usage (failed/stopped turns also made
                         # model calls) for policy callables and the subtree roll-up below, in a
@@ -11849,6 +11946,7 @@ async def _relay_runner_stream_once(
                             event.get("response", {}),
                             session_id,
                             conversation_store,
+                            conversation=terminal_snapshot,
                         )
                     if evt_type in _TERMINAL_RESPONSE_EVENT_TYPES:
                         _turn_status = evt_type.split(".", 1)[1]  # "completed" etc.
@@ -12524,6 +12622,7 @@ async def _evaluate_input_policy(
     actor: dict[str, str] | None = None,
     file_store: FileStore | None = None,
     artifact_store: ArtifactStore | None = None,
+    agent: Agent | None = None,
 ) -> dict[str, Any] | None:
     """
     Evaluate a user message against REQUEST (input) phase policy rules.
@@ -12577,7 +12676,7 @@ async def _evaluate_input_policy(
     # Resolve the agent spec off the event loop (blocking DB + cold-cache
     # bundle fetch). Spec only, so the cheap skip check below runs before
     # the more expensive engine build.
-    spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
+    spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store, agent)
     if spec is None:
         return None
     # Skip only when there are no agent guardrails AND no server-wide
@@ -12830,7 +12929,12 @@ def configure_subagent_block_notifier(
         wake_dispatch=_wake_dispatch,
         loop=loop,
     )
-    _pending_elicitations.set_elicitation_observer(notifier.observe)
+
+    def _observe(conversation_id: str, event: dict[str, Any]) -> None:
+        notifier.observe(conversation_id, event)
+        session_triggers.observe_elicitation(conversation_id, event)
+
+    _pending_elicitations.set_elicitation_observer(_observe)
 
     def _uninstall() -> None:
         """Remove the observer and cancel any outstanding wake futures."""
@@ -15410,24 +15514,28 @@ async def _child_session_summaries_from_conversations(
     """
     if not children:
         return []
-    child_ids = [child.id for child in children]
-    message_items_by_child = await asyncio.to_thread(
-        conv_store.list_latest_message_items_for_conversations,
-        child_ids,
-        10,
-    )
-    previews = {
-        child_id: _latest_message_preview(message_items)
-        for child_id, message_items in message_items_by_child.items()
-    }
-    return [
-        _child_session_summary_from_conversation(
-            child,
-            (parent_ids or {}).get(child.id, parent_session_id),
-            previews.get(child.id),
+
+    def build() -> list[ChildSessionSummary]:
+        # The summaries are built in the same worker as the read: at a
+        # thousand children that build is tens of milliseconds of Python.
+        message_items_by_child = conv_store.list_latest_message_items_for_conversations(
+            [child.id for child in children],
+            10,
         )
-        for child in children
-    ]
+        previews = {
+            child_id: _latest_message_preview(message_items)
+            for child_id, message_items in message_items_by_child.items()
+        }
+        return [
+            _child_session_summary_from_conversation(
+                child,
+                (parent_ids or {}).get(child.id, parent_session_id),
+                previews.get(child.id),
+            )
+            for child in children
+        ]
+
+    return await asyncio.to_thread(build)
 
 
 # A successful runner ``/mcp/execute`` reply is ``JSONResponse({"result": {"output": output}})``:
