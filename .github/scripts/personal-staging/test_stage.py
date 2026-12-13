@@ -2772,3 +2772,49 @@ def test_production_workflow_is_a_retired_stub():
     assert "exit 1" in step["run"]
     for retired in ("stage.py", "gh release", "extras-production", "secrets."):
         assert retired not in text
+
+
+def test_rebase_rescue_uses_rr_cache_on_retry(env, tmp_path):
+    """A PR needing both upstream rebase rescue and a seeded rr-cache merge succeeds."""
+    # Seed a shared file with two non-overlapping regions on upstream main.
+    env.advance_main("shared.txt", "top-base\n1\n2\n3\n4\n5\nbottom-base\n")
+    # PR 2 branches before upstream moves bottom-base; it edits top-base AND adds a line.
+    pr2 = env.add_pr(2, "shared.txt", "top-pr2\n1\n2\n3\n4\n5\nbottom-base\n")
+    # Upstream modifies bottom-base AND adds an unrelated file; also PR 1 edits top-base.
+    env.advance_main("shared.txt", "top-base\n1\n2\n3\n4\n5\nbottom-upstream\n")
+    pr1 = env.add_pr(1, "shared.txt", "top-pr1\n1\n2\n3\n4\n5\nbottom-upstream\n")
+    # Record a rr-cache seed for the rebased PR 2 colliding with PR 1 on top-base.
+    seed_dir = tmp_path / "rr-cache"
+    seed_dir.mkdir()
+    scratch = tmp_path / "seed-work"
+    git(tmp_path, "clone", str(env.upstream), str(scratch))
+    git(scratch, "config", "user.name", "t")
+    git(scratch, "config", "user.email", "t@t")
+    git(scratch, "fetch", "origin", "main", "refs/pull/1/head:pr1", "refs/pull/2/head:pr2")
+    git(scratch, "checkout", "pr2")
+    git(scratch, "rebase", "origin/main")
+    rebased_pr2 = git(scratch, "rev-parse", "HEAD").stdout.strip()
+    git(scratch, "checkout", "pr1")
+    git(
+        scratch,
+        "-c",
+        "rerere.enabled=true",
+        "merge",
+        "--no-ff",
+        "--no-commit",
+        rebased_pr2,
+        check=False,
+    )
+    (scratch / "shared.txt").write_text("top-both\n1\n2\n3\n4\n5\nbottom-upstream\n")
+    git(scratch, "-c", "rerere.enabled=true", "rerere")
+    for entry in (scratch / ".git/rr-cache").iterdir():
+        shutil.copytree(entry, seed_dir / entry.name)
+
+    report = env.run([pr1, pr2], rr_cache_dir=seed_dir)
+    assert report["skipped"] == []
+    applied_2 = next(p for p in report["applied"] if p["pr"] == 2)
+    assert applied_2["rerere_paths"] == ["shared.txt"]
+    assert (
+        git(env.work, "show", f"{report['staging_sha']}:shared.txt").stdout
+        == "top-both\n1\n2\n3\n4\n5\nbottom-upstream\n"
+    )

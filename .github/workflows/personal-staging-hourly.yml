@@ -204,9 +204,10 @@ jobs:
               await github.rest.issues.createLabel({ owner, repo, name: LABEL, color: 'b60205',
                 description: 'Hourly personal staging composition has a skipped pin' });
             }
-            const edgeIds = new Set([...result.regressions, ...result.new_pins].map(item => item.pr));
+            const itemKey = item => (item.pr != null ? `#${item.pr}` : `branch:${item.current?.branch ?? item.branch ?? 'unknown'}`);
+            const edgeIds = new Set([...result.regressions, ...result.new_pins].map(itemKey));
             const ongoing = result.skipped_pins
-              .filter(item => !edgeIds.has(item.pr))
+              .filter(item => !edgeIds.has(itemKey(item)))
               .map(item => ({ pr: item.pr, current: item, ongoing: true }));
             const findings = [...result.regressions, ...result.new_pins, ...ongoing];
             const code = value => {
@@ -222,7 +223,7 @@ jobs:
               const status = item.ongoing ? 'still skipped' : kind;
               const seeded = item.previous_rerere_paths?.length ? `; prior rerere paths: ${item.previous_rerere_paths.map(code).join(', ')}` : '';
               const paths = item.current.conflict_paths?.map(code).join(', ') || code(item.current.reason || 'unknown');
-              return `- **#${item.pr}**: ${status}; current conflict: ${paths}${seeded}`;
+              return `- **${itemKey(item)}**: ${status}; current conflict: ${paths}${seeded}`;
             });
             const body = [`High-severity staging composition regression in [run #${context.runNumber}](${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}):`, '', ...lines].join('\n');
             if (existing) {
