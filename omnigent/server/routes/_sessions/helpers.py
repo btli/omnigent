@@ -9748,7 +9748,6 @@ async def _dispatch_skill_slash_command_to_runner(
         conversation_store,
     )
 
-    from omnigent.native.permission_modes import acp_permission_turn_flag
     from omnigent.tools.browser_agent_tools import (
         browser_agent_tools_turn_flag,
         host_chrome_turn_flag,
@@ -9767,7 +9766,6 @@ async def _dispatch_skill_slash_command_to_runner(
         "browser_renderer_available": session_stream.has_subscribers(session_id),
         **browser_agent_tools_turn_flag(conv.labels),
         **host_chrome_turn_flag(),
-        **acp_permission_turn_flag(conv.labels),
         # The forwarded message carries ``meta_content`` — i.e. the
         # META item (persisted_items[1]), not the user-visible item.
         # Hand the runner that id so a cold-cache reload drops the
