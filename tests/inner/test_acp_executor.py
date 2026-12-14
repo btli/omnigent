@@ -35,9 +35,11 @@ from omnigent.inner.acp_executor import (
     AcpAgentConfig,
     AcpExecutor,
     _is_auth_required_error,
+    _PromptTurn,
     _resolve_cwd,
     _unattended_auth_method_id,
 )
+from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
     ExecutorConfig,
@@ -225,6 +227,16 @@ async def test_reset_returns_to_the_agents_starting_model_without_a_configured_o
     assert [row["id"] for row in ex._model_options() if row["isDefault"]] == ["a"]
 
 
+def test_an_agent_with_a_model_catalog_reports_its_catalog_id() -> None:
+    """A ``model`` config option echo must not replace the catalog id the agent runs."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_session_models(
+        {"currentModelId": "pro-low", "availableModels": [{"modelId": "pro-low"}]}
+    )
+    ex._note_config_options([{"id": "model", "currentValue": "pro", "options": []}])
+    assert ex._active_model == "pro-low"
+
+
 def test_model_options_flatten_grouped_config_options_and_mark_the_default() -> None:
     """An agent with only a ``model`` config option still fills the picker."""
     ex = AcpExecutor(AcpAgentConfig(command="x", default_model=""))
@@ -251,6 +263,33 @@ def test_model_options_flatten_grouped_config_options_and_mark_the_default() -> 
         {"id": "fast", "displayName": "Fast", "isDefault": True},
         {"id": "large", "displayName": "large", "isDefault": False},
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delegate_writes", [True, False])
+async def test_initialize_offers_file_writes_unless_the_extension_declines(
+    delegate_writes: bool,
+) -> None:
+    """Generic agents keep delegated writes; an extension may offer reads only."""
+    from omnigent.inner.acp_extension import AcpExtension
+
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x"),
+        os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")),
+        extension=AcpExtension(name="acme", delegate_fs_writes=delegate_writes),
+    )
+    sent: dict[str, dict] = {}
+
+    async def fake_rpc(method, params, timeout=30.0):
+        sent[method] = params
+        return {"result": {"agentCapabilities": {}}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    await ex._ensure_initialized()
+    assert sent["initialize"]["clientCapabilities"]["fs"] == {
+        "readTextFile": True,
+        "writeTextFile": delegate_writes,
+    }
 
 
 @pytest.mark.asyncio
@@ -935,6 +974,21 @@ def test_claimed_completion_frame_emits_no_spurious_parent_card() -> None:
                 "title": "omnigent: sys session get info",
                 "rawInput": {"session_id": ""},
                 "_meta": {"goose": {"toolCall": {"toolName": "omnigent__sys_session_get_info"}}},
+            },
+            True,
+        ),
+        (
+            {
+                "title": "Run mcp_omnigent_sys_session_get_info",
+                "name": "mcp_omnigent_sys_session_get_info",
+            },
+            True,
+        ),
+        (
+            {
+                "title": "MCP Tool sys_session_get_info",
+                "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "omnigent", "ToolName": "sys_session_get_info"},
             },
             True,
         ),
@@ -2754,12 +2808,27 @@ async def test_model_override_allowed_within_curated_list() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["rpc-error", "no-option", "different-echo", "timeout"])
+@pytest.mark.parametrize("gate", ["curated-list", "strict-extension"])
 async def test_curated_model_failure_stops_before_prompt_and_remains_retryable(
-    failure: str,
+    failure: str, gate: str
 ) -> None:
-    """An unsuccessful selection must never send the turn on the previous model."""
+    """An unsuccessful selection must never send the turn on the previous model.
+
+    Both gates that make a rejected selection fail the turn share this path: a
+    curated ``available_models`` list, and an extension with
+    ``strict_model_selection`` (agy, which has no curated list).
+    """
     ex = AcpExecutor(
-        AcpAgentConfig(command="x", available_models=("model-a", "model-b"), omnigent_mcp=False)
+        AcpAgentConfig(
+            command="x",
+            available_models=("model-a", "model-b") if gate == "curated-list" else (),
+            omnigent_mcp=False,
+        ),
+        extension=(
+            AcpExtension(name="strict", strict_model_selection=True)
+            if gate == "strict-extension"
+            else NO_ACP_EXTENSION
+        ),
     )
     ex._proc = type("P", (), {"returncode": None})()  # type: ignore[assignment]
     ex._reader_task = Mock(spec=asyncio.Task)
@@ -3159,3 +3228,182 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
         assert prompts[0]["params"]["prompt"] == [{"type": "text", "text": ""}]
     if fresh_session and tail.get("role") == "user":
         assert "old reply" in prompts[0]["params"]["prompt"][0]["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state", ["before-initialize", "process-exited", "reader-stopped", "no-open-turn"]
+)
+async def test_a_mid_turn_message_waits_without_a_live_steering_turn(state: str) -> None:
+    """
+    Steering needs an agent that steers, a live process and an open turn.
+
+    Otherwise the runtime keeps the message for its next turn; a steer sent anyway
+    would run unseen after the turn ended.
+    """
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x"),
+        extension=AcpExtension(name="steer", steers_with_prompt=lambda _: True),
+    )
+    ex._steering_supported = state != "before-initialize"
+    ex._proc = Mock(returncode=0 if state == "process-exited" else None)
+    ex._reader_task = asyncio.get_running_loop().create_future()
+    if state == "reader-stopped":
+        ex._reader_task.set_result(None)
+    ex._session_id = "s1"
+    ex._turn_prompts = None if state == "no-open-turn" else {}
+    ex._send = AsyncMock()  # type: ignore[method-assign]
+
+    assert ex.supports_live_message_queue() is (state == "no-open-turn")
+    assert await ex.enqueue_session_message("key", "steer") is False
+    ex._send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_steer_that_fails_to_send_is_left_for_the_next_turn() -> None:
+    """
+    A steer the write fails to deliver is withdrawn, so the turn never waits on it.
+
+    Returning ``False`` keeps the message with the runtime for its next turn, so it is
+    not delivered twice.
+    """
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x"),
+        extension=AcpExtension(name="steer", steers_with_prompt=lambda _: True),
+    )
+    ex._steering_supported = True
+    ex._proc = Mock(returncode=None)
+    ex._session_id = "s1"
+    ex._turn_prompts = {}
+    ex._send = AsyncMock(side_effect=BrokenPipeError("agent stdin closed"))  # type: ignore[method-assign]
+
+    assert await ex.enqueue_session_message("key", "steer") is False
+    assert ex._turn_prompts == {}
+    assert ex._pending == {}
+
+
+def _steering_executor() -> AcpExecutor:
+    """An executor whose agent process looks alive and steering-capable, with no reader."""
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x"),
+        extension=AcpExtension(name="steer", steers_with_prompt=lambda _: True),
+    )
+    ex._steering_supported = True
+    ex._proc = Mock(returncode=None)
+    ex._reader_task = asyncio.get_running_loop().create_future()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._system_prompt_sent = True
+    return ex
+
+
+@pytest.mark.asyncio
+async def test_a_turn_fails_promptly_when_the_agent_stdout_has_closed() -> None:
+    """
+    A prompt sent after the agent's stdout closed is answered with an error at once.
+
+    **What breaks if this fails**: the turn waits the full prompt idle timeout (300 s)
+    for an answer no reader will ever deliver.
+    """
+    ex = _steering_executor()
+    reader_done = asyncio.get_running_loop().create_future()
+    reader_done.set_result(None)
+    ex._reader_task = reader_done
+    ex._send = AsyncMock()  # type: ignore[method-assign]
+
+    async def collect():
+        return [event async for event in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+
+    events = await asyncio.wait_for(collect(), timeout=5)
+    assert isinstance(events[-1], ExecutorError)
+    assert "ACP process error" in events[-1].message
+
+
+@pytest.mark.asyncio
+async def test_interrupt_grace_waits_for_a_steer_as_well_as_the_first_prompt() -> None:
+    """
+    On interrupt, the grace period waits for every outstanding prompt of the turn.
+
+    **What breaks if this fails**: the agent is torn down before the steered prompt
+    answers its cancel, and the turn reports a spurious process error.
+    """
+    ex = _steering_executor()
+    loop = asyncio.get_running_loop()
+    first = loop.create_future()
+    steer = loop.create_future()
+    first.set_result({"result": {"stopReason": "cancelled"}})
+    ex._turn_prompts = {
+        1: _PromptTurn(1, first, [], None),
+        2: _PromptTurn(2, steer, [], None, steered=True),
+    }
+    ex._active_prompt_request_id = 1
+    ex._cancel_grace_deadline = loop.time() + 2.0
+
+    async def steer_answers_later() -> None:
+        await asyncio.sleep(0.2)
+        steer.set_result({"result": {"stopReason": "cancelled"}})
+
+    answer = asyncio.create_task(steer_answers_later())
+    ex._proc = None
+    await ex.close()
+    # close() returned only after the steered prompt answered its cancel.
+    assert steer.done() and not steer.cancelled()
+    await answer
+
+
+@pytest.mark.asyncio
+async def test_a_refused_steer_whose_resend_fails_ends_the_turn_with_an_error() -> None:
+    """
+    When the refused steer is resent and the write fails, the turn ends with an error.
+
+    **What breaks if this fails**: the exception escapes run_turn raw, and the adapter
+    reports an internal failure instead of a turn error.
+    """
+    ex = _steering_executor()
+    sent: list[dict] = []
+
+    async def fake_send(message: dict) -> None:
+        sent.append(message)
+        if message.get("method") != "session/prompt":
+            return
+        if len(sent) == 1:
+            return  # the first prompt stays open until the steer is refused
+        if len(sent) == 2:
+            ex._pending[message["id"]].set_result({"error": {"message": "No active turn"}})
+            ex._pending[sent[0]["id"]].set_result({"result": {"stopReason": "end_turn"}})
+            return
+        raise BrokenPipeError("agent stdin closed")
+
+    ex._send = fake_send  # type: ignore[method-assign]
+
+    async def collect():
+        events = []
+        async for event in ex.run_turn([{"role": "user", "content": "first"}], [], ""):
+            events.append(event)
+        return events
+
+    task = asyncio.create_task(collect())
+    while not sent:
+        await asyncio.sleep(0)
+    assert await ex.enqueue_session_message("key", "refused steer") is True
+    events = await asyncio.wait_for(task, timeout=5)
+    assert isinstance(events[-1], ExecutorError)
+    assert "could not be sent" in events[-1].message
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_steer_write_is_withdrawn_and_the_cancel_propagates() -> None:
+    """
+    A steer whose write is cancelled is withdrawn, and the cancellation keeps going.
+
+    **What breaks if this fails**: the turn waits on a prompt nobody sent, or the
+    cancellation is swallowed and the adapter's watcher never stops.
+    """
+    ex = _steering_executor()
+    ex._turn_prompts = {}
+    ex._send = AsyncMock(side_effect=asyncio.CancelledError())  # type: ignore[method-assign]
+
+    with pytest.raises(asyncio.CancelledError):
+        await ex.enqueue_session_message("key", "steer")
+    assert ex._turn_prompts == {}
+    assert ex._pending == {}
