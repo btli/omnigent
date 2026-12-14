@@ -55,7 +55,7 @@ import secrets
 import shlex
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
@@ -68,6 +68,7 @@ from omnigent.inner.acp_subagents import SubAgentActivity, SubAgentStart, read_s
 from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
+    EnqueuedContent,
     Executor,
     ExecutorConfig,
     ExecutorError,
@@ -185,6 +186,9 @@ except ValueError as exc:
 if not math.isfinite(_PROMPT_TIMEOUT_SECONDS) or _PROMPT_TIMEOUT_SECONDS <= 0:
     raise ValueError(_PROMPT_TIMEOUT_ERR)
 
+# How much of a reply's opening text is checked for an agent's error shape.
+_TURN_ERROR_PROBE_CHARS = 200
+
 # Idle timeout for the initial ACP handshake (initialize / session setup).
 _INIT_TIMEOUT_SECONDS = 30.0
 
@@ -262,6 +266,12 @@ class AcpAgentConfig:
     :param default_model: Model to restore when a per-turn override is cleared.
         ``None`` preserves the launch-model fallback; an empty string uses the
         model originally reported by the ACP session.
+    :param auth_method_id: ACP auth method to send when ``session/new`` requires
+        authentication. ``None`` picks the first advertised method that does not
+        need a browser.
+    :param spawn_env: Variables set in the agent's environment on top of the
+        allowlisted host environment, e.g. a credential resolved by a vendor
+        extension.
     """
 
     command: str
@@ -276,10 +286,35 @@ class AcpAgentConfig:
     available_models: tuple[str, ...] = ()
     env_unset: tuple[str, ...] = ()
     default_model: str | None = None
+    auth_method_id: str | None = None
+    spawn_env: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 class _AcpModelSwitchError(RuntimeError):
     """A rejected model selection, before the ACP prompt is sent."""
+
+
+@dataclass
+class _PromptTurn:
+    """One ``session/prompt`` request on the live session, belonging to the open turn.
+
+    :param request_id: The JSON-RPC id the prompt was sent under.
+    :param future: Resolves with the agent's response (``stopReason`` or ``error``).
+    :param blocks: The prompt's content blocks, kept so a refused steer can be resent.
+    :param input_item_id: The persisted user item the prompt carries, or ``None``.
+    :param steered: ``True`` for a message sent into a turn that was already running.
+    """
+
+    request_id: int
+    future: asyncio.Future[_AcpJsonObject]
+    blocks: list[_AcpJsonObject]
+    input_item_id: str | None
+    steered: bool = False
+
+
+def _answered_with_error(prompt: asyncio.Future[_AcpJsonObject]) -> bool:
+    """Whether a prompt was answered with a JSON-RPC error rather than a transport failure."""
+    return prompt.done() and prompt.exception() is None and "error" in prompt.result()
 
 
 class _AcpRequestError(Exception):
@@ -368,6 +403,20 @@ def _select_option_values(options: object) -> list[tuple[str, str]]:
         if isinstance(value, str) and value:
             pairs.append((value, name if isinstance(name, str) and name else value))
     return pairs
+
+
+def _tool_name(tool_call: _AcpJsonObject) -> str | None:
+    """The tool's machine name from a ``tool_call`` (or permission ``toolCall``).
+
+    Antigravity sends the tool's own name in ``name`` (``run_command``) and display
+    text in ``title`` (the command line), so ``name`` wins when present; the
+    portable ``title`` / ``kind`` cover agents that send only those.
+    """
+    for key in ("name", "title", "kind"):
+        value = tool_call.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
 
 
 def _is_auth_required_error(error: object) -> bool:
@@ -556,6 +605,11 @@ class AcpExecutor(Executor):
         self._session_id: str | None = None
         self._initialized: bool = False
         self._image_supported: bool = False
+        # Set from the initialize result when the extension says the agent steers a
+        # running turn with the next prompt; cleared with the handshake state.
+        self._steering_supported: bool = False
+        # The live turn's session/prompt requests while it is open, else ``None``.
+        self._turn_prompts: dict[int, _PromptTurn] | None = None
         # One-way latch per subprocess: set after a successful ACP
         # ``authenticate``; reset on restart so a fresh process re-auths.
         self._authenticated: bool = False
@@ -564,6 +618,9 @@ class AcpExecutor(Executor):
         # actually reports that authentication is required.
         self._auth_advertisement: _AcpJsonObject = {}
         self._system_prompt_sent: bool = False
+        # Set when session/new carried the system prompt through the extension's
+        # ``_meta``, so the first turn does not fold it in again.
+        self._system_prompt_in_session: bool = False
         # Model ids the agent listed in ``session/new.models.availableModels``.
         # Non-empty means the agent selects models through ``session/set_model``
         # rather than a ``model`` session config option.
@@ -623,6 +680,7 @@ class AcpExecutor(Executor):
         # subprocess died. ``_initialized`` is a one-way latch.
         self._initialized = False
         self._image_supported = False
+        self._steering_supported = False
         self._authenticated = False
         self._auth_advertisement = {}
         env = self._build_spawn_env()
@@ -852,7 +910,7 @@ class AcpExecutor(Executor):
         read defensively rather than assumed present.
         """
         config = getattr(self, "_config", None)
-        return clean_agent_env(
+        env = clean_agent_env(
             allow_prefixes=(),
             extra_allowed=(
                 *getattr(config, "env_passthrough", ()),
@@ -860,6 +918,8 @@ class AcpExecutor(Executor):
             ),
             deny_exact=getattr(config, "env_unset", ()),
         )
+        env.update(getattr(config, "spawn_env", {}))
+        return env
 
     def _warn_initialize_failed(self, reason: str) -> None:
         """Point a failed handshake at the env allowlist.
@@ -876,6 +936,10 @@ class AcpExecutor(Executor):
             reason,
         )
 
+    @property
+    def _delegates_fs_writes(self) -> bool:
+        return self._fs_delegation and self._extension.delegate_fs_writes
+
     async def _ensure_initialized(self) -> None:
         """Perform the ``initialize`` handshake if not already done."""
         if self._initialized:
@@ -889,7 +953,7 @@ class AcpExecutor(Executor):
                     "clientCapabilities": {
                         "fs": {
                             "readTextFile": self._fs_delegation,
-                            "writeTextFile": self._fs_delegation,
+                            "writeTextFile": self._delegates_fs_writes,
                         },
                         "terminal": False,
                     },
@@ -917,6 +981,8 @@ class AcpExecutor(Executor):
         # already authenticated via env/disk). ``_ensure_session`` reacts
         # only when ``session/new`` actually demands authentication.
         self._auth_advertisement = result if isinstance(result, dict) else {}
+        steers = self._extension.steers_with_prompt
+        self._steering_supported = steers is not None and steers(self._auth_advertisement)
         self._initialized = True
 
     async def _authenticate(self, method_id: str) -> None:
@@ -951,7 +1017,9 @@ class AcpExecutor(Executor):
         a login that cannot succeed on a headless host. With no advertised
         methods at all, return the original error untouched.
         """
-        method_id = _unattended_auth_method_id(self._auth_advertisement)
+        method_id = self._config.auth_method_id or _unattended_auth_method_id(
+            self._auth_advertisement
+        )
         if method_id is None:
             if self._auth_advertisement.get("authMethods"):
                 error = resp["error"]
@@ -965,13 +1033,14 @@ class AcpExecutor(Executor):
         await self._authenticate(method_id)
         return await self._rpc(_AGENT_METHOD_SESSION_NEW, params, timeout=_INIT_TIMEOUT_SECONDS)
 
-    async def _ensure_session(self) -> str:
+    async def _ensure_session(self, system_prompt: str = "") -> str:
         """Create (or reuse) an ACP session, returning the session id.
 
         In ``server`` mode we send only ``cwd`` + ``mcpServers`` and adopt the id
         the agent returns. In ``client`` mode we generate the id and send it.
         ``mcpServers`` carries Omnigent's builtin tools (via the shared serve-mcp
-        relay) unless disabled — see :class:`OmnigentAcpMcp`.
+        relay) unless disabled — see :class:`OmnigentAcpMcp`. When the extension
+        can carry *system_prompt* in ``session/new`` ``_meta``, it goes there.
         """
         if self._session_id is not None:
             return self._session_id
@@ -988,6 +1057,14 @@ class AcpExecutor(Executor):
             params["sessionId"] = client_id
         if self._config.send_model_in_session_new and self._config.model:
             params["model"] = self._config.model
+        prompt_meta = self._extension.system_prompt_meta
+        session_meta = (
+            prompt_meta(self._auth_advertisement, system_prompt)
+            if prompt_meta is not None and system_prompt and self._config.inject_system_prompt
+            else None
+        )
+        if session_meta is not None:
+            params["_meta"] = session_meta
 
         resp = await self._rpc(_AGENT_METHOD_SESSION_NEW, params, timeout=_INIT_TIMEOUT_SECONDS)
         if "error" in resp and not self._authenticated and _is_auth_required_error(resp["error"]):
@@ -1004,6 +1081,7 @@ class AcpExecutor(Executor):
                 "ACP session/new response missing sessionId: " + json.dumps(resp)[:200]
             )
         self._session_id = session_id
+        self._system_prompt_in_session = session_meta is not None
         # Capture the agent's advertised model from session/new's config options, so a
         # turn's usage can name it. Agents that report the model here (e.g. jcode) would
         # otherwise leave it unknown until a later config_option_update, leaving the
@@ -1107,7 +1185,7 @@ class AcpExecutor(Executor):
                 result = self._permission_outcome(params, allow=allow, option_id=option_id)
             elif method == "fs/read_text_file" and self._fs_delegation:
                 result = await self._handle_fs_read(params)
-            elif method == "fs/write_text_file" and self._fs_delegation:
+            elif method == "fs/write_text_file" and self._delegates_fs_writes:
                 result = await self._handle_fs_write(params)
             else:
                 error = {
@@ -1207,10 +1285,7 @@ class AcpExecutor(Executor):
         call_id = tool_call.get("toolCallId")
         call_id = call_id if isinstance(call_id, str) else None
         name = (
-            tool_call.get("title")
-            or tool_call.get("kind")
-            or (self._tool_names.get(call_id) if call_id else None)
-            or "tool"
+            _tool_name(tool_call) or (self._tool_names.get(call_id) if call_id else None) or "tool"
         )
         args = tool_call.get("rawInput")
         if not isinstance(args, dict):
@@ -1577,7 +1652,13 @@ class AcpExecutor(Executor):
                 (inner.get("toolName", "") if isinstance(inner, dict) else "")
                 or goose.get("toolName", "")
             )
-        candidates = {c for c in (name, raw_tool, meta_tool) if c}
+        # Antigravity's generic MCP tool names the server and tool in its input.
+        routed_tool = ""
+        if isinstance(raw, dict):
+            server, tool = raw.get("ServerName"), raw.get("ToolName")
+            if isinstance(server, str) and isinstance(tool, str) and server and tool:
+                routed_tool = f"mcp_{server}_{tool}"
+        candidates = {c for c in (name, raw_tool, meta_tool, routed_tool) if c}
         return not self._bridge_tool_aliases.isdisjoint(candidates)
 
     def _reset_session_state(self) -> None:
@@ -1586,6 +1667,7 @@ class AcpExecutor(Executor):
         self._initial_model = None
         self._system_prompt_sent = False
         self._advertised_models = None
+        self._system_prompt_in_session = False
         self._tool_names.clear()
         self._tool_inputs.clear()
         self._bridge_tool_aliases = frozenset()
@@ -1642,7 +1724,7 @@ class AcpExecutor(Executor):
                 events.append(ReasoningChunk(delta=text, event_type="reasoning_text"))
         elif update_type == _UPDATE_TOOL_CALL:
             call_id = update.get("toolCallId")
-            name = update.get("title") or update.get("kind") or "tool"
+            name = _tool_name(update) or "tool"
             raw_input = update.get("rawInput")
             args = raw_input if isinstance(raw_input, dict) else {}
             if isinstance(call_id, str) and call_id:
@@ -1723,8 +1805,14 @@ class AcpExecutor(Executor):
         current = model_option.get("currentValue")
         if not isinstance(current, str) or not current:
             return None
-        self._active_model = current
+        # An agent that also lists a model catalog names its live model there.
+        if not self._session_model_ids:
+            self._active_model = current
         return current
+
+    def _rejected_model_fails_turn(self) -> bool:
+        """Whether a rejected model selection fails the turn, not the current model."""
+        return bool(self._config.available_models) or self._extension.strict_model_selection
 
     async def _apply_model_override(self, session_id: str, model: str | None) -> None:
         """Warm-switch the agent's model via ACP ``session/set_config_option``.
@@ -1764,7 +1852,7 @@ class AcpExecutor(Executor):
             return
         # Before the first config update, the RPC response determines support.
         if self._config_option_ids and self._model_config_option_id is None:
-            if available:
+            if self._rejected_model_fails_turn():
                 raise _AcpModelSwitchError(
                     f"ACP agent exposes no model option for switching to {model!r}."
                 )
@@ -1785,7 +1873,7 @@ class AcpExecutor(Executor):
             },
         )
         if "error" in response:
-            if available:
+            if self._rejected_model_fails_turn():
                 raise _AcpModelSwitchError(
                     f"ACP agent rejected model {model!r}: "
                     f"{response['error'].get('message', response['error'])}"
@@ -1812,7 +1900,7 @@ class AcpExecutor(Executor):
         )
         if echoed_model is None:
             self._active_model = model
-        elif available and echoed_model != model:
+        elif self._rejected_model_fails_turn() and echoed_model != model:
             raise _AcpModelSwitchError(
                 f"ACP agent selected {echoed_model!r} instead of requested model {model!r}."
             )
@@ -1861,7 +1949,7 @@ class AcpExecutor(Executor):
             _AGENT_METHOD_SET_MODEL, {"sessionId": session_id, "modelId": model}
         )
         if "error" in response:
-            if self._config.available_models:
+            if self._rejected_model_fails_turn():
                 raise _AcpModelSwitchError(
                     f"ACP agent rejected model {model!r}: "
                     f"{response['error'].get('message', response['error'])}"
@@ -1938,7 +2026,7 @@ class AcpExecutor(Executor):
             if self._proc is None or self._proc.returncode is not None:
                 await self._start_process()
             await self._ensure_initialized()
-            session_id = await self._ensure_session()
+            session_id = await self._ensure_session(system_prompt)
         except (HarnessSandboxPreparationError, HarnessSandboxValidationError):
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1956,7 +2044,7 @@ class AcpExecutor(Executor):
         try:
             await self._apply_model_override(session_id, requested_model)
         except Exception as exc:  # noqa: BLE001
-            if self._config.available_models:
+            if self._rejected_model_fails_turn():
                 if not isinstance(exc, _AcpModelSwitchError):
                     # A transport failure leaves the actual selection uncertain.
                     self._active_model = None
@@ -1991,14 +2079,7 @@ class AcpExecutor(Executor):
             if role == "user":
                 latest_user_idx = idx
                 content = msg.get("content", "") if isinstance(msg, dict) else ""
-                if isinstance(content, str):
-                    user_text = content
-                elif isinstance(content, list):
-                    if self._image_supported:
-                        image_blocks = self._image_blocks_from_content(content)
-                    user_text = self._text_from_blocks(
-                        content, emit_image_marker=not self._image_supported
-                    )
+                user_text, image_blocks = self._user_content_to_prompt(content)
                 break
 
         # On a fresh session, replay prior conversation so a subprocess restart
@@ -2016,95 +2097,278 @@ class AcpExecutor(Executor):
         # injection to avoid prepending text that confuses the agent's internal
         # Claude model into emitting XML tool-call fragments (#4917).
         if fresh_session:
-            if system_prompt and self._config.inject_system_prompt:
+            if (
+                system_prompt
+                and self._config.inject_system_prompt
+                and not self._system_prompt_in_session
+            ):
                 user_text = f"{system_prompt}\n\n{user_text}" if user_text else system_prompt
             self._system_prompt_sent = True
-
-        prompt_blocks: list[_AcpJsonObject] = []
-        if user_text or not image_blocks:
-            prompt_blocks.append({"type": "text", "text": user_text})
-        prompt_blocks.extend(image_blocks)
 
         # Drain stale items from a prior turn, plus anything the switch above queued.
         await self._drain_stale_queue()
 
-        self._rpc_id += 1
-        req_id = self._rpc_id
         loop = asyncio.get_event_loop()
-        fut: asyncio.Future[_AcpJsonObject] = loop.create_future()
-        self._pending[req_id] = fut
-        self._active_prompt_request_id = req_id
+        turns: dict[int, _PromptTurn] = {}
+        first = self._start_prompt(
+            turns, self._prompt_blocks(user_text, image_blocks), input_item_id
+        )
+        self._active_prompt_request_id = first.request_id
         self._cancel_grace_deadline = None
+        await self._send_prompt(session_id, first)
+        # Steers are accepted only once the first prompt is on the wire, so they follow it.
+        queue_get: asyncio.Task[_AcpJsonObject] | None = None
+        error_probe = ""
 
+        def close_turn() -> None:
+            """Refuse further steers and drop the queue wait, before the turn's last event."""
+            nonlocal queue_get
+            if queue_get is not None:
+                queue_get.cancel()
+                queue_get = None
+            if self._turn_prompts is turns:
+                self._turn_prompts = None
+
+        self._turn_prompts = turns
+        try:
+            deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+            accumulated_text: list[str] = []
+            turn_error: str | None = None
+
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    close_turn()
+                    yield ExecutorError(message="Timeout waiting for ACP response", retryable=True)
+                    return
+
+                reader = self._reader_task
+                if reader is not None and reader.done():
+                    # The agent's stdout closed: nothing will answer what is still outstanding.
+                    for turn in turns.values():
+                        if not turn.future.done():
+                            turn.future.set_exception(EOFError("ACP subprocess closed stdout"))
+
+                # Complete only once every prompt of this turn has answered and the queue is
+                # drained, so trailing chunks aren't truncated. A steer may answer before the
+                # first prompt's updates have finished streaming.
+                if all(turn.future.done() for turn in turns.values()) and self._queue.empty():
+                    refused = [
+                        turn
+                        for turn in turns.values()
+                        if turn.steered and _answered_with_error(turn.future)
+                    ]
+                    if refused:
+                        # A refused steer runs as a normal prompt in this same turn, not lost.
+                        for turn in refused:
+                            del turns[turn.request_id]
+                        for turn in refused:
+                            resent = self._start_prompt(turns, turn.blocks, turn.input_item_id)
+                            try:
+                                await self._send_prompt(session_id, resent)
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("acp[%s] resend failed: %s", self._config.name, exc)
+                                close_turn()
+                                yield ExecutorError(
+                                    message=f"ACP prompt could not be sent: {exc}", retryable=True
+                                )
+                                return
+                        continue
+                    responses: list[_AcpJsonObject] = []
+                    for turn in turns.values():
+                        try:
+                            responses.append(turn.future.result())
+                        except Exception as exc:
+                            logger.exception("ACP process response retrieval failed")
+                            close_turn()
+                            self._reset_session_state()
+                            yield ExecutorError(
+                                message=f"ACP process error: {exc}", retryable=True
+                            )
+                            return
+                    failed = next(
+                        (response for response in responses if "error" in response), None
+                    )
+                    if failed is not None:
+                        close_turn()
+                        error_msg = failed["error"].get("message", "Unknown ACP error")
+                        if "Session not found" in error_msg:
+                            self._reset_session_state()
+                        yield ExecutorError(message=error_msg, retryable=True)
+                        return
+                    if turn_error is not None:
+                        close_turn()
+                        yield ExecutorError(message=turn_error, retryable=True)
+                        return
+                    result = responses[-1].get("result", {})
+                    usage = (
+                        self._usage_with_active_model(result) if isinstance(result, dict) else None
+                    )
+                    close_turn()
+                    # In-process every turn; the runner posts only a list the server lacks.
+                    if self._advertised_models is not None:
+                        yield ModelOptionsReported(models=self._model_options())
+                    yield TurnComplete(response="".join(accumulated_text), usage=usage)
+                    return
+
+                # Wake on the next notification, any outstanding answer, or the agent's exit,
+                # so the turn ends as soon as its last prompt answers. The get task is kept
+                # across wake-ups.
+                if queue_get is None:
+                    queue_get = asyncio.ensure_future(self._queue.get())
+                waits: set[asyncio.Future[_AcpJsonObject] | asyncio.Future[None]] = {queue_get}
+                waits.update(turn.future for turn in turns.values() if not turn.future.done())
+                if reader is not None and not reader.done():
+                    waits.add(reader)
+                await asyncio.wait(
+                    waits,
+                    timeout=min(remaining, 2.0),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not queue_get.done():
+                    continue
+                notification = queue_get.result()
+                queue_get = None
+
+                method = notification.get("method", "")
+                params = notification.get("params", {})
+
+                if method == _CLIENT_NOTIFICATION_SESSION_UPDATE:
+                    update = params.get("update", {})
+                    for event in self._handle_session_update(update):
+                        if isinstance(event, TextChunk):
+                            # Classify the reply's opening text only: an error line can span
+                            # chunks, and a ⚠ line later in a reply is ordinary text.
+                            if turn_error is None and len(error_probe) < _TURN_ERROR_PROBE_CHARS:
+                                error_probe += event.text
+                                turn_error = self._turn_error_text(error_probe)
+                                if turn_error is not None:
+                                    continue
+                            accumulated_text.append(event.text)
+                        yield event
+                elif notification.get("id") is not None and notification.get("method"):
+                    # Server-initiated request (session/request_permission / fs/*):
+                    # routes through policy + elicitation. Blocks while the human decides.
+                    await self._respond_to_agent_request(notification)
+
+                # Inbound message = progress; reset the idle deadline.
+                deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+        finally:
+            close_turn()
+
+    def _turn_error_text(self, text: str) -> str | None:
+        """The error an extension reads from a message chunk, if the agent wrote one."""
+        classify = self._extension.turn_error_text
+        return classify(text) if classify is not None else None
+
+    def _user_content_to_prompt(self, content: object) -> tuple[str, list[_AcpJsonObject]]:
+        """Split one user message into its prompt text and its image blocks."""
+        if isinstance(content, str):
+            return content, []
+        if isinstance(content, list):
+            image_blocks = (
+                self._image_blocks_from_content(content) if self._image_supported else []
+            )
+            text = self._text_from_blocks(content, emit_image_marker=not self._image_supported)
+            return text, image_blocks
+        return "", []
+
+    @staticmethod
+    def _prompt_blocks(user_text: str, image_blocks: list[_AcpJsonObject]) -> list[_AcpJsonObject]:
+        """The ``session/prompt`` content blocks for one user message."""
+        blocks: list[_AcpJsonObject] = []
+        if user_text or not image_blocks:
+            blocks.append({"type": "text", "text": user_text})
+        blocks.extend(image_blocks)
+        return blocks
+
+    def _start_prompt(
+        self,
+        turns: dict[int, _PromptTurn],
+        blocks: list[_AcpJsonObject],
+        input_item_id: str | None,
+        *,
+        steered: bool = False,
+    ) -> _PromptTurn:
+        """Allocate a ``session/prompt`` id and its answer future for the open turn."""
+        self._rpc_id += 1
+        request_id = self._rpc_id
+        future: asyncio.Future[_AcpJsonObject] = asyncio.get_event_loop().create_future()
+        self._pending[request_id] = future
+        turn = _PromptTurn(request_id, future, blocks, input_item_id, steered)
+        turns[request_id] = turn
+        return turn
+
+    async def _send_prompt(self, session_id: str, turn: _PromptTurn) -> None:
+        """Write one ``session/prompt`` request for *turn*."""
         await self._send(
             {
                 "jsonrpc": "2.0",
-                "id": req_id,
+                "id": turn.request_id,
                 "method": _AGENT_METHOD_SESSION_PROMPT,
                 "params": {
                     "sessionId": session_id,
-                    "prompt": prompt_blocks,
-                    "_meta": {_META_INPUT_ITEM_ID: input_item_id},
+                    "prompt": turn.blocks,
+                    "_meta": {_META_INPUT_ITEM_ID: turn.input_item_id},
                 },
             }
         )
 
-        deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
-        accumulated_text: list[str] = []
+    def supports_live_message_queue(self) -> bool:
+        """Whether a mid-turn message can steer the running turn.
 
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                yield ExecutorError(message="Timeout waiting for ACP response", retryable=True)
-                return
+        True only once an initialize result from an agent that steers (agy 1.5+) is in
+        hand and its process is alive. Before that, a mid-turn message waits for the next turn.
+        """
+        proc = self._proc
+        reader = self._reader_task
+        return (
+            self._steering_supported
+            and proc is not None
+            and proc.returncode is None
+            and reader is not None
+            and not reader.done()
+        )
 
-            # Complete only once the future is resolved AND the queue is drained,
-            # so trailing chunks aren't truncated.
-            if fut.done() and self._queue.empty():
-                try:
-                    response = fut.result()
-                except Exception as exc:
-                    logger.exception("ACP process response retrieval failed")
-                    self._reset_session_state()
-                    yield ExecutorError(message=f"ACP process error: {exc}", retryable=True)
-                    return
-                if "error" in response:
-                    error_msg = response["error"].get("message", "Unknown ACP error")
-                    if "Session not found" in error_msg:
-                        self._reset_session_state()
-                    yield ExecutorError(message=error_msg, retryable=True)
-                    return
-                result = response.get("result", {}) if isinstance(response, dict) else {}
-                usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
-                # In-process every turn; the runner posts only a list the server lacks.
-                if self._advertised_models is not None:
-                    yield ModelOptionsReported(models=self._model_options())
-                yield TurnComplete(response="".join(accumulated_text), usage=usage)
-                return
+    async def enqueue_session_message(
+        self,
+        session_key: str,  # noqa: ARG002 — one ACP session per process
+        content: EnqueuedContent,
+    ) -> bool:
+        """Steer the running turn by sending *content* as another ``session/prompt``.
 
-            try:
-                notification = await asyncio.wait_for(
-                    self._queue.get(), timeout=min(remaining, 2.0)
-                )
-            except TimeoutError:
-                continue
+        The steer's updates stream into the turn that is already open, and the turn ends
+        only after every prompt it sent has answered.
 
-            method = notification.get("method", "")
-            params = notification.get("params", {})
+        :returns: ``False`` when no turn is open or the agent cannot steer, so the runtime
+            keeps the message for its next turn.
+        """
+        turns = self._turn_prompts
+        session_id = self._session_id
+        if turns is None or session_id is None or not self.supports_live_message_queue():
+            return False
+        user_text, image_blocks = self._user_content_to_prompt(content)
+        steer = self._start_prompt(
+            turns, self._prompt_blocks(user_text, image_blocks), None, steered=True
+        )
+        try:
+            await self._send_prompt(session_id, steer)
+        except asyncio.CancelledError:
+            # Withdraw the steer, then keep the cancellation: the write may have landed, and
+            # swallowing the cancel would leave the adapter's watcher waiting for work forever.
+            self._withdraw_steer(turns, steer)
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # Treat a failed write as not sent, so the runtime keeps the message for its next turn.
+            self._withdraw_steer(turns, steer)
+            logger.warning("acp[%s] steer not sent: %s", self._config.name, exc)
+            return False
+        return True
 
-            if method == _CLIENT_NOTIFICATION_SESSION_UPDATE:
-                update = params.get("update", {})
-                for event in self._handle_session_update(update):
-                    if isinstance(event, TextChunk):
-                        accumulated_text.append(event.text)
-                    yield event
-            elif notification.get("id") is not None and notification.get("method"):
-                # Server-initiated request (session/request_permission / fs/*):
-                # routes through policy + elicitation. Blocks while the human decides.
-                await self._respond_to_agent_request(notification)
-
-            # Inbound message = progress; reset the idle deadline.
-            deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+    def _withdraw_steer(self, turns: dict[int, _PromptTurn], steer: _PromptTurn) -> None:
+        """Forget a steer the turn must not wait on."""
+        turns.pop(steer.request_id, None)
+        self._pending.pop(steer.request_id, None)
 
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — one ACP session per process
         """Abort the running turn via the ACP ``session/cancel`` notification.
@@ -2141,19 +2405,23 @@ class AcpExecutor(Executor):
 
     async def close(self) -> None:
         """Allow a cancelled prompt to answer, then terminate the agent subprocess."""
-        if self._cancel_grace_deadline is not None and self._active_prompt_request_id is not None:
-            response = self._pending.get(self._active_prompt_request_id)
+        if self._cancel_grace_deadline is not None:
+            # Every prompt of the open turn, a steer included, must answer its cancel.
+            answers = [turn.future for turn in (self._turn_prompts or {}).values()]
+            if self._active_prompt_request_id is not None:
+                active = self._pending.get(self._active_prompt_request_id)
+                if active is not None:
+                    answers.append(active)
+            undone = [answer for answer in answers if not answer.done()]
             remaining = self._cancel_grace_deadline - asyncio.get_running_loop().time()
-            if response is not None and not response.done():
-                # Keep the reader and stdin alive while the cancelled prompt answers.
-                if remaining > 0:
-                    await asyncio.wait({response}, timeout=remaining)
-                if not response.done():
-                    logger.debug(
-                        "acp[%s] session/prompt %s cancel grace expired without a response",
-                        self._config.name,
-                        self._active_prompt_request_id,
-                    )
+            # Keep the reader and stdin alive while the cancelled prompts answer.
+            if undone and remaining > 0:
+                await asyncio.wait(undone, timeout=remaining)
+            if any(not answer.done() for answer in undone):
+                logger.debug(
+                    "acp[%s] cancelled session/prompt did not answer within the grace period",
+                    self._config.name,
+                )
         self._cancel_grace_deadline = None
         self._active_prompt_request_id = None
         self._reset_session_state()
