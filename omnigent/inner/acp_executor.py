@@ -90,6 +90,7 @@ from omnigent.inner.executor import (
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
 from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
+from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.process_logging import current_process_log_path, display_log_path
 from omnigent.runtime.telemetry import current_session_id
 
@@ -156,9 +157,9 @@ _READ_TOOL_KINDS = frozenset({"read", "search", "think"})
 _EDIT_TOOL_KIND = "edit"
 # agy's generic MCP tool, whose input names the server and tool it routes to.
 _GENERIC_MCP_TOOL = "call_mcp_tool"
-# Omnigent tools a stance answers without a card. The rest ask unless bypassPermissions,
-# as claude-sdk pre-approves Omnigent's tools only outside its ask-style modes.
-_READ_ONLY_OMNIGENT_TOOLS = frozenset(
+# Omnigent tools a stance answers without a card: read-only ones, plus the journal, timer and
+# reminder tools native sessions also run unprompted. The rest ask unless bypassPermissions.
+_STANCE_ALLOWED_OMNIGENT_TOOLS = frozenset(
     {
         "list_comments",
         "load_skill",
@@ -174,6 +175,7 @@ _READ_ONLY_OMNIGENT_TOOLS = frozenset(
         "sys_terminal_list",
         "sys_terminal_read",
         *MEMORY_READ_TOOL_NAMES,
+        *UNPROMPTED_OMNIGENT_TOOLS,
     }
 )
 
@@ -1400,7 +1402,7 @@ class AcpExecutor(Executor):
             return False
         omnigent_tool = self._omnigent_tool(agent_name, args)
         if omnigent_tool is not None:
-            return omnigent_tool in _READ_ONLY_OMNIGENT_TOOLS
+            return omnigent_tool in _STANCE_ALLOWED_OMNIGENT_TOOLS
         kind = self._announced(tool_call, "kind")
         if kind in _READ_TOOL_KINDS or (kind is None and agent_name in stance.read_tool_names):
             return True
