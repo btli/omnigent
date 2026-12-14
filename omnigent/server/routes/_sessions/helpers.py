@@ -12500,6 +12500,16 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT
         )
+    from omnigent.native.permission_modes import ACP_PERMISSION_MODE_LABEL_KEY
+
+    if ACP_PERMISSION_MODE_LABEL_KEY in labels:
+        if not at_creation:
+            # Only create sets it, from the validated permission_mode.
+            raise OmnigentError(
+                "An ACP session's permission mode is set when it is created",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        del labels[ACP_PERMISSION_MODE_LABEL_KEY]
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 
     if MANAGER_TARGET_LABEL in labels:
