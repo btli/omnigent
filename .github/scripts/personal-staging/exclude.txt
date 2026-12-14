@@ -3,3 +3,5 @@
 # PR numbers only. Blank lines and `#` comments are ignored. A listed PR is
 # held out of every ring's composition until removed.
 11185             # Android connection status; rebased onto upstream 12-12, but its composition with #8770 still needs a MainActivityTest seed carrying its own Databricks test hostnames, which the reference policy rejects (12-12)
+11645             # Genie logo in composer chips; stacked on closed #6109, whose successor #16351 merged upstream 12-14 and already ships the Genie Code logo. Held out until it is retargeted onto main or closed (Bryan's call, rebase-1214b)
+13301             # Genie picker row off the Agent SDK switcher; stacked on closed #6109 (superseded by upstream #16351, merged 12-14). Held out until it is retargeted onto main or closed (Bryan's call, rebase-1214b)
