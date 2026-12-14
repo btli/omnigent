@@ -15,6 +15,8 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.native.permission_modes import ACP_PERMISSION_MODE_LABEL_KEY, ACP_PERMISSION_MODES
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
 from tests.server.helpers import create_test_agent
 from tests.server.routes.test_factory_identity_sessions import (
@@ -651,3 +653,211 @@ async def test_override_growth_rejects_patch_without_mutation(client: httpx.Asyn
     assert conv.harness_override == harness
     assert conv.model_override is None
     assert conv.title != "must not persist"
+
+
+async def test_acp_permission_mode_is_stamped_on_the_session_and_sent_in_the_runner_init(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A New Chat ACP mode is validated, kept as the session's label, and sent in its init.
+
+    A client-supplied label for the key is replaced by the validated mode, so a label
+    can't set a mode the create path would refuse. The runner reads the mode from the
+    init snapshot's own field, so the turn doesn't carry it.
+    """
+    captured = _stub_runner_client(monkeypatch)
+    agent = await create_test_agent(client)
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "initial_items": [],
+            "harness_override": "antigravity-acp",
+            "permission_mode": "acceptEdits",
+            "labels": {ACP_PERMISSION_MODE_LABEL_KEY: "bypassPermissions"},
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["labels"][ACP_PERMISSION_MODE_LABEL_KEY] == "acceptEdits"
+
+    event = await client.post(
+        f"/v1/sessions/{resp.json()['id']}/events",
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        },
+    )
+    assert event.status_code == 202, event.text
+    (init,) = [body for path, body in captured["posts"] if path == "/v1/sessions"]
+    assert init["session_init"]["snapshot"]["acp_permission_mode"] == "acceptEdits"
+    assert {"acp_permission_mode", "session_acp_permission_mode"}.isdisjoint(captured["body"])
+
+
+@pytest.mark.parametrize("mode", ACP_PERMISSION_MODES["antigravity-acp"])
+async def test_a_persons_new_acp_session_takes_every_mode_new_chat_offers(
+    client: httpx.AsyncClient, mode: str
+) -> None:
+    """New Chat offers each of these modes, Skip permissions included, for a top-level create."""
+    agent = await create_test_agent(client)
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "harness_override": "antigravity-acp",
+            "permission_mode": mode,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["labels"][ACP_PERMISSION_MODE_LABEL_KEY] == mode
+
+
+@pytest.mark.parametrize("creator", ["child-session", "agent-request"])
+async def test_acp_create_by_an_agent_or_as_a_child_refuses_a_mode_that_skips_approval(
+    client: httpx.AsyncClient, creator: str
+) -> None:
+    """Only a person's own top-level session may skip approval; an agent could be steered to."""
+    agent = await create_test_agent(client)
+    body: dict[str, Any] = {
+        "agent_id": agent["id"],
+        "harness_override": "antigravity-acp",
+        "permission_mode": "bypassPermissions",
+    }
+    headers: dict[str, str] = {}
+    if creator == "child-session":
+        parent = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+        assert parent.status_code == 201, parent.text
+        body["parent_session_id"] = parent.json()["id"]
+    else:
+        headers[RUNNER_TUNNEL_TOKEN_HEADER] = "runner-token"
+    resp = await client.post("/v1/sessions", json=body, headers=headers)
+    assert resp.status_code == 400, resp.text
+    assert "skips approval" in resp.text
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "agent-request",
+        "child-session",
+        "worker",
+        "automation",
+        "identity",
+        "continuation",
+        "role",
+        "approval-required",
+    ],
+)
+async def test_only_a_persons_own_top_level_create_may_skip_approval(
+    client: httpx.AsyncClient, condition: str
+) -> None:
+    """Each sign of an agent, automation or managed session makes the create not in person.
+
+    **What breaks if this fails**: a session an agent or automation starts takes
+    bypassPermissions, which a steered creator could pick to run unasked.
+    """
+    from starlette.requests import Request
+
+    from omnigent.native.permission_modes import created_session_launch_args
+    from omnigent.planes.api import RoleSessionRequest
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes._sessions.orchestration import _person_creates_top_level
+    from omnigent.server.schemas import SessionCreateRequest
+
+    agent = await create_test_agent(client)
+    source = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert source.status_code == 201, source.text
+    source_conv = get_conversation_store().get_conversation(source.json()["id"])
+    assert source_conv is not None
+    headers = [(RUNNER_TUNNEL_TOKEN_HEADER.lower().encode(), b"runner-token")]
+    request = Request({"type": "http", "headers": headers if condition == "agent-request" else []})
+    body = SessionCreateRequest(
+        agent_id=agent["id"],
+        parent_session_id=source_conv.id if condition == "child-session" else None,
+    )
+    role = RoleSessionRequest(
+        workspace_id=1,
+        project_id="a" * 32,
+        identity_id="b" * 32,
+        start_key="start",
+        user_id=None,
+        title="Role",
+    )
+    signs: dict[str, Any] = {
+        "created_by": source_conv if condition == "worker" else None,
+        "created_by_scheduled_task_id": "task-1" if condition == "automation" else None,
+        "identity_source_session_id": source_conv.id if condition == "identity" else None,
+        "continuation": source_conv if condition == "continuation" else None,
+        "role_session": role if condition == "role" else None,
+        "approval_required": condition == "approval-required",
+    }
+    in_person = Request({"type": "http", "headers": []})
+    plain = SessionCreateRequest(agent_id=agent["id"])
+    unset = {key: (False if key == "approval_required" else None) for key in signs}
+    assert _person_creates_top_level(in_person, plain, **unset)
+
+    person_top_level = _person_creates_top_level(request, body, **signs)
+    assert not person_top_level
+    with pytest.raises(ValueError, match="skips approval"):
+        created_session_launch_args(
+            "antigravity-acp", "bypassPermissions", person_top_level=person_top_level
+        )
+
+
+async def test_acp_create_without_a_mode_keeps_the_label_absent(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A session without a picked mode forwards none, so the agent's own mode applies.
+
+    A client's event data naming a mode, under the key a runner reads or the one older
+    runners read, doesn't reach the runner either.
+    """
+    captured = _stub_runner_client(monkeypatch)
+    agent = await create_test_agent(client)
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "initial_items": [],
+            "harness_override": "antigravity-acp",
+            "labels": {ACP_PERMISSION_MODE_LABEL_KEY: "acceptEdits"},
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    assert ACP_PERMISSION_MODE_LABEL_KEY not in resp.json()["labels"]
+    event = await client.post(
+        f"/v1/sessions/{resp.json()['id']}/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}],
+                "acp_permission_mode": "bypassPermissions",
+                "session_acp_permission_mode": "bypassPermissions",
+            },
+        },
+    )
+    assert event.status_code == 202, event.text
+    (init,) = [body for path, body in captured["posts"] if path == "/v1/sessions"]
+    assert init["session_init"]["snapshot"]["acp_permission_mode"] is None
+    assert {"acp_permission_mode", "session_acp_permission_mode"}.isdisjoint(captured["body"])
+
+
+async def test_acp_permission_mode_cannot_be_edited_after_create(
+    client: httpx.AsyncClient,
+) -> None:
+    """Only create sets the ACP mode, so an edit can't bypass its validation."""
+    agent = await create_test_agent(client)
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "harness_override": "antigravity-acp",
+            "permission_mode": "acceptEdits",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    edit = await client.patch(
+        f"/v1/sessions/{resp.json()['id']}",
+        json={"labels": {ACP_PERMISSION_MODE_LABEL_KEY: "bypassPermissions"}},
+    )
+    assert edit.status_code == 400, edit.text
+    assert "set when it is created" in edit.text
