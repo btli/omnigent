@@ -59,6 +59,7 @@ import {
 } from "@/lib/projectLaunchPreferences";
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import { AgentHarnessPicker, ConnectHostDialog } from "./NewChatDialog";
+import { ProjectMcpDisabledField } from "./ProjectMcpDisabledField";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
@@ -1011,6 +1012,14 @@ export function ProjectSettingsDialog({
               onEnabledChange={reportFactoryEnabled}
               onPendingChange={setFactoryPending}
               disabled={updateConfig.isPending}
+            />
+          )}
+
+          {projectId !== null && (
+            <ProjectMcpDisabledField
+              projectId={projectId}
+              hostId={modelCatalogHostId}
+              onDropdownOpenChange={onDropdownOpenChange}
             />
           )}
 
