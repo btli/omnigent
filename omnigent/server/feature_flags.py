@@ -120,6 +120,7 @@ class Feature(StrEnum):
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     HOST_STATS = "host_stats"
+    A2UI = "a2ui"
 
 
 class FeatureIntent(StrEnum):
@@ -858,6 +859,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.34.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.A2UI,
+        description="Let agents render interactive A2UI surfaces in the transcript",
+        owner="server",
+        review_by_release="0.29.0",
     ),
 )
 
