@@ -63,6 +63,14 @@ class DeliveryClaim:
     completed: str
 
 
+@dataclass(frozen=True)
+class BoundedSessionOwner:
+    """Owner resolution from a bounded grant scan."""
+
+    user_id: str | None
+    complete: bool
+
+
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
@@ -73,6 +81,7 @@ SPAWN_TREE_READ_CAP = 2000
 
 if TYPE_CHECKING:
     from omnigent.db.account_authority import AccountAuthority
+    from omnigent.session_import.errors import LocalImportError
 
 # Label set on a fork of a session that had a working directory, or a
 # runner-bound native session whose working-directory metadata was lost.
@@ -312,6 +321,8 @@ FACTORY_STARTED_BY_LABEL_KEY = "omnigent.factory.started_by"
 FACTORY_STOPPED_BY_LABEL_KEY = "omnigent.factory.stopped_by"
 # Server-owned approval provenance, inherited independently of identity binding.
 ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
+# Server-owned: the token count a Factory role session auto-compacts at, e.g. "250000".
+AUTO_COMPACT_WINDOW_LABEL_KEY = "omnigent.auto_compact_window"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
 MAX_SESSION_FAMILY_MEMBERS = 100
 
@@ -319,6 +330,53 @@ MAX_SESSION_FAMILY_MEMBERS = 100
 def family_pinned_label_key(user_id: str | None) -> str:
     """Derive the caller's family pin key within the label column's length limit."""
     return _scoped_pin_key(FAMILY_PIN_LABEL_PREFIX, user_id)
+
+
+# Smallest and largest auto-compaction token counts a session may carry.
+AUTO_COMPACT_WINDOW_MIN = 1_000
+AUTO_COMPACT_WINDOW_MAX = 1_000_000
+# The terminal-ensure request key that carries the server's resolved window to the runner.
+AUTO_COMPACT_WINDOW_REQUEST_KEY = "auto_compact_window"
+
+
+def auto_compact_window_label_value(raw: object) -> int | None:
+    """*raw* as an auto-compaction token count, or ``None`` when out of range or not a number."""
+    if not isinstance(raw, str) or not raw.isdecimal():
+        return None
+    value = int(raw)
+    return value if AUTO_COMPACT_WINDOW_MIN <= value <= AUTO_COMPACT_WINDOW_MAX else None
+
+
+def auto_compact_window_for_launch(
+    labels: Mapping[str, Any] | None,
+    *,
+    requested_window: int | None,
+    requested_off: bool,
+) -> int | None:
+    """The window a launch uses, from the session's trusted labels and the server's request.
+
+    Only a session whose labels carry the identity binding can take the request's window
+    or be switched off by it, and then the stored label applies otherwise. Any other session
+    launches with no window.
+    """
+    if labels is None or PROJECT_IDENTITY_LABEL_KEY not in labels:
+        return None
+    if requested_off:
+        return None
+    if requested_window is not None:
+        return requested_window
+    return auto_compact_window_label_value(labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY))
+
+
+def auto_compact_window_from_labels(labels: Mapping[str, Any] | None) -> int | None:
+    """A role session's auto-compaction token count, or ``None``.
+
+    Only a session carrying the identity binding in the same label map has a window,
+    so a window label copied onto an ordinary session is ignored.
+    """
+    if labels is None or PROJECT_IDENTITY_LABEL_KEY not in labels:
+        return None
+    return auto_compact_window_label_value(labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY))
 
 
 # Labels that must NOT cross into a new session context — deliberately
@@ -394,6 +452,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
     _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY,
+    # The human who started the source's current turn; a fork's own turns stamp their actor.
+    "omnigent.turn_actor",
     # A truncated fork's newest item differs; its next append recomputes it.
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
@@ -1226,6 +1286,32 @@ class ConversationStore(ABC):
         Includes archived, child and side-chat members without hydrating them.
         """
         raise NotImplementedError
+
+    @abstractmethod
+    def retire_idle_run_sandbox(
+        self,
+        host_id: str,
+        *,
+        expected_host: Any,
+        conversation_id: str | None,
+        offline_before: int,
+        within_budget: Callable[[], bool] | None = None,
+    ) -> Any | None:
+        """
+        Tombstone a managed sandbox host that is offline, and unbind its run's session.
+
+        Retires only when the host, read under its row lock, is not live and its heartbeat is
+        at or before *offline_before*. Refuses while the session or a satellite has a pending
+        elicitation or pending input, or a satellite has its own satellite. Honors each
+        database's lock order when the conversation database is separate.
+
+        :param host_id: The run's sandbox host.
+        :param expected_host: The host snapshot the caller read.
+        :param conversation_id: The run's session, or ``None``.
+        :param offline_before: Epoch seconds; a heartbeat at or after this keeps the host.
+        :param within_budget: Checked immediately before commit; false writes nothing.
+        :returns: The tombstone, or ``None``.
+        """
 
     @abstractmethod
     def list_side_chat_ids(
@@ -2253,6 +2339,11 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
+    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
+        """Return the explicit owner and whether the bounded grant scan was complete."""
+        ...
+
+    @abstractmethod
     def get_session_owner_authority(
         self, conversation_id: str, *, owner_only: bool = False
     ) -> "AccountAuthority | None":
@@ -3221,3 +3312,22 @@ class ConversationStore(ABC):
             ``False`` otherwise.
         """
         ...
+
+    def classify_import_error(
+        self,
+        exc: BaseException,  # noqa: ARG002 - the default hook; backends override it
+    ) -> "LocalImportError | None":
+        """
+        Classify a storage failure raised while persisting one imported session.
+
+        The import routes call this for any non-``OmnigentError`` exception
+        from create/append/label writes, so a backend can turn its own errors
+        (e.g. a gRPC ``RESOURCE_EXHAUSTED`` for an oversized item) into an
+        actionable per-session failure instead of a generic internal error.
+
+        :param exc: The exception the store raised.
+        :returns: A :class:`~omnigent.session_import.errors.LocalImportError`
+            carrying the import code and user message, or ``None`` when the
+            backend doesn't recognize the error (reported as ``internal``).
+        """
+        return None
