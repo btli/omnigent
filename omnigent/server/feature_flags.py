@@ -106,6 +106,7 @@ class Feature(StrEnum):
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
     HOST_STATS = "host_stats"
+    A2UI = "a2ui"
 
 
 class FeatureIntent(StrEnum):
@@ -768,6 +769,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="web",
         review_by_release="0.33.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.A2UI,
+        description="Let agents render interactive A2UI surfaces in the transcript",
+        owner="server",
+        review_by_release="0.29.0",
     ),
 )
 
