@@ -645,6 +645,8 @@ def _load_user_mcp_servers(real_home: Path) -> dict[str, object]:
 
 def seed_isolated_agy_home(
     bridge_dir: Path,
+    *,
+    workspace: Path | None = None,
 ) -> dict[str, str]:
     """Seed the per-session isolated agy Gemini dir and return env overrides.
 
@@ -663,6 +665,7 @@ def seed_isolated_agy_home(
     the user's real ``~/.gemini`` (the footgun this whole design avoids).
 
     :param bridge_dir: Native Antigravity bridge directory.
+    :param workspace: Resolved runner launch directory to trust in this session only.
     :returns: Env overrides to layer onto the agy launch environment. Currently
         empty because ``HOME`` must stay real for platform auth.
     """
@@ -686,7 +689,7 @@ def seed_isolated_agy_home(
     _seed_isolated_agy_settings(real_home, iso_gemini)
     _strip_isolated_agy_status_line(bridge_dir)
     _seed_isolated_agy_mcp_permissions(bridge_dir)
-    _seed_isolated_agy_trusted_workspaces(bridge_dir, real_home)
+    _seed_isolated_agy_trusted_workspaces(bridge_dir, real_home, workspace=workspace)
     _seed_isolated_agy_onboarding_marker(real_home, iso_gemini)
 
     # Seed the migration marker so agy does not churn a from-scratch migration on
@@ -1237,24 +1240,37 @@ def _isolated_trusted_workspaces(bridge_dir: Path) -> list[object] | None:
     return _trusted_workspaces_of(loaded[1], loaded[0])
 
 
-def _seed_isolated_agy_trusted_workspaces(bridge_dir: Path, real_home: Path) -> None:
+def _seed_isolated_agy_trusted_workspaces(
+    bridge_dir: Path, real_home: Path, *, workspace: Path | None = None
+) -> None:
     """
-    Merge the workspace trust the user already granted into this session's settings.
+    Merge existing trust and the runner's launch directory into private settings.
 
-    Sources are the user's real agy ``settings.json`` (read only, honored as agy wrote
-    it) and the host record of answers seen at agy's trust menu. Seeding never writes
+    Preserve the user's real agy ``settings.json`` entries and the host record
+    of answers seen at agy's trust menu. Seeding never writes
     the record, and a seeded entry never shows the menu, so it is never recorded as a
     decision. Entries are compared verbatim, never resolved, so trust does not follow a
     moved symlink. Merge-only; malformed files are left untouched and failures logged.
 
     :param bridge_dir: Native Antigravity bridge directory being seeded.
     :param real_home: The user's real home directory, read only.
+    :param workspace: Resolved runner cwd, omitted outside runner-owned launches.
     """
     real_path = real_home / ".gemini" / "antigravity-cli" / "settings.json"
     real_entries = [
         entry for entry in _read_trusted_workspaces(real_path) or [] if isinstance(entry, str)
     ]
     additions = [*real_entries, *_host_trusted_workspaces(real_home)]
+    if workspace is not None and _trust_entry_allowed(str(workspace), real_home):
+        # A new sandbox has no prior trust decisions. Use only the exact cwd the
+        # runner resolved for the terminal, never a broader parent or a moved link.
+        with contextlib.suppress(OSError, RuntimeError):
+            if (
+                workspace.resolve(strict=True) == workspace
+                and workspace.is_dir()
+                and workspace not in real_home.resolve().parents
+            ):
+                additions.append(str(workspace))
     if not additions:
         return
     loaded = _load_isolated_agy_settings(bridge_dir)

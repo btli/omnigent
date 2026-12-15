@@ -3827,6 +3827,26 @@ def test_seed_merges_real_and_recorded_trust_without_duplicates(
     assert json.loads(real_settings.read_text(encoding="utf-8")) == real_payload
 
 
+def test_runner_workspace_trust_is_scoped_to_a_fresh_session(
+    agy_trust_root: Path, tmp_path: Path
+) -> None:
+    """A cold launch trusts just its directory, without propagating it to another session."""
+    home = Path.home()
+    workspace = home / "workspace"
+    workspace.mkdir(parents=True)
+    session = prepare_bridge_dir("bridge_fresh")
+    for _ in range(2):
+        seed_isolated_agy_home(session, workspace=workspace.resolve())
+    assert _trusted_workspaces(session) == [str(workspace.resolve())]
+    assert not _mod.host_trust_record_path().exists()
+    assert not (home / ".gemini/antigravity-cli/settings.json").exists()
+
+    other = prepare_bridge_dir("bridge_other")
+    for unsafe in (home, home.parent, Path(home.anchor), Path("relative"), tmp_path / "missing"):
+        seed_isolated_agy_home(other, workspace=unsafe)
+    assert _trusted_workspaces(other) == []
+
+
 def test_broad_trust_is_honored_only_from_the_users_agy_settings(
     agy_trust_root: Path, tmp_path: Path, agy_pane: _FakeAgyPane
 ) -> None:
