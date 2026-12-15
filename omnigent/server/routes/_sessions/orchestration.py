@@ -9295,11 +9295,15 @@ async def _forward_event_to_runner(
                     extra={"session_id": session_id},
                 )
 
+    from omnigent.native.permission_modes import ACP_PERMISSION_MODE_TURN_KEYS
     from omnigent.tools.browser_agent_tools import (
         browser_agent_tools_turn_flag,
         host_chrome_turn_flag,
     )
 
+    # The ACP mode is server-owned; runners that read it from the turn trust these keys.
+    for key in ACP_PERMISSION_MODE_TURN_KEYS:
+        forwarded_data.pop(key, None)
     # Flatten SessionEventInput {type, data} into the runner's
     # discriminated-union shape {type, ...data_fields}. The runner's
     # POST handler expects the harness event shape, not the
@@ -14228,6 +14232,36 @@ def _creator_permission_launch_options(
     )
 
 
+def _person_creates_top_level(
+    request: Request,
+    body: SessionCreateInput,
+    *,
+    created_by: Conversation | None,
+    created_by_scheduled_task_id: str | None,
+    identity_source_session_id: str | None,
+    continuation: Conversation | None,
+    role_session: RoleSessionRequest | None,
+    approval_required: bool,
+) -> bool:
+    """Whether a person creates this top-level session in person, e.g. from New Chat.
+
+    Not an agent, automation, child, worker, identity, continuation or role session, and
+    not one whose actions need approval.
+    """
+    from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+
+    return (
+        not request_from_agent(request)
+        and body.parent_session_id is None
+        and created_by is None
+        and created_by_scheduled_task_id is None
+        and identity_source_session_id is None
+        and continuation is None
+        and role_session is None
+        and not approval_required
+    )
+
+
 async def _create_session_from_existing_agent(
     conversation_store: ConversationStore,
     agent_store: AgentStore,
@@ -14971,9 +15005,19 @@ async def _create_session_from_existing_agent(
                 "permission_mode can't be combined with terminal_launch_args or sub_agent_name",
                 code=ErrorCode.INVALID_INPUT,
             )
+        person_top_level = _person_creates_top_level(
+            request,
+            body,
+            created_by=created_by,
+            created_by_scheduled_task_id=created_by_scheduled_task_id,
+            identity_source_session_id=identity_source_session_id,
+            continuation=continuation,
+            role_session=role_session,
+            approval_required=approval_required,
+        )
         try:
             permission_launch_args = created_session_launch_args(
-                selected_harness, body.permission_mode
+                selected_harness, body.permission_mode, person_top_level=person_top_level
             )
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
@@ -15293,6 +15337,16 @@ async def _create_session_from_existing_agent(
     # Server-set after the reserved-label check: the HTTP resolution's and a role's launch window.
     initial_labels.update(project_resolution.launch_labels)
     initial_labels.update(getattr(request.state, "role_launch_labels", None) or {})
+    # A client's ACP label was dropped by _reject_server_reserved_label_seed; the mode is
+    # the validated permission_mode.
+    from omnigent.native.permission_modes import (
+        ACP_PERMISSION_MODE_LABEL_KEY,
+        ACP_PERMISSION_MODES,
+    )
+
+    acp_permission_mode = body.permission_mode
+    if acp_permission_mode is not None and selected_harness in ACP_PERMISSION_MODES:
+        initial_labels[ACP_PERMISSION_MODE_LABEL_KEY] = acp_permission_mode
     if role_session is not None and role_session.started_by is not None:
         from omnigent.stores.conversation_store import FACTORY_STARTED_BY_LABEL_KEY
 
