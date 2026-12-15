@@ -16,6 +16,7 @@ from omnigent.entities import (
     NewConversationItem,
     PagedList,
 )
+from omnigent.native.permission_modes import ACP_PERMISSION_MODE_LABEL_KEY
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery
 from omnigent.stores.conversation_store.activity_error import (
@@ -340,7 +341,8 @@ def family_pinned_label_key(user_id: str | None) -> str:
 #     silently re-arm ``--dangerously-bypass-approvals-and-sandbox`` with no
 #     typed re-confirmation and no banner, violating the "impossible to
 #     enable accidentally" contract (#657). Dropping it forces each session
-#     that runs bypass to make its own explicit opt-in.
+#     that runs bypass to make its own explicit opt-in. The ACP permission mode is
+#     the same kind of opt-in, so it is dropped the same way.
 _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
     {
         "omnigent.claude_native.bridge_id",
@@ -349,6 +351,7 @@ _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
         "omnigent.last_context_window",
         "omnigent.startup",
         CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        ACP_PERMISSION_MODE_LABEL_KEY,
     }
 )
 
