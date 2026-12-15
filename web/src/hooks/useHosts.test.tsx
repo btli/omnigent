@@ -544,7 +544,7 @@ describe("useHosts", () => {
     }
   });
 
-  it.each(["flag disabled", "setup flow", "host override", "failed read"])(
+  it.each(["flag disabled", "setup flow", "host override", "failed read", "host stats on"])(
     "keeps the normal polling cadence for %s despite a connected stream",
     async (scenario) => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -552,6 +552,7 @@ describe("useHosts", () => {
       vi.spyOn(capabilities, "reducedUiPollingEnabled").mockReturnValue(
         scenario !== "flag disabled",
       );
+      vi.spyOn(capabilities, "hostStatsEnabled").mockReturnValue(scenario === "host stats on");
       if (scenario === "host override")
         host.setOmnigentHostConfig({ pollIntervals: { hosts: 10 } });
       fetchMock.mockImplementation(async () =>
