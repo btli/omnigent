@@ -78,6 +78,7 @@ import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import { FactoryTicketWaitCard } from "./FactoryTicketWaitCard";
 import { askCommentText } from "./factoryTicketEvents";
 import { useLoadedTicketEvents } from "./useFactoryTicketActivity";
 import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
@@ -581,7 +582,8 @@ function FactoryTicketPanelBody({
             onStart={(field) => editor.start(ticket, field)}
             onCancel={() => editor.cancel("title")}
           />
-          <div className="w-full empty:hidden">
+          <div className="flex w-full flex-col gap-2 empty:hidden">
+            <FactoryTicketWaitCard projectId={projectId} labels={ticket.labels} />
             {ticket.ask && (
               <FactoryTicketDecision
                 ask={ticket.ask}
