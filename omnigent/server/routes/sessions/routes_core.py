@@ -145,6 +145,10 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
+from omnigent.server.project_mcp_disabled import (
+    project_mcp_disabled_for,
+    with_mcp_project_disabled,
+)
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
@@ -423,6 +427,31 @@ _MAX_LABEL_KEYS = 16
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
 _SIDE_CHAT_PAGE_REREADS = 3
+
+
+def _launches_session(
+    request: Request,
+    user_id: str | None,
+    level: int | None,
+    conv: Conversation,
+    *,
+    permissions_enabled: bool,
+) -> bool:
+    """Whether the caller owns *conv* or is its bound runner, which launch its harness.
+
+    A child reached through its parent's grant has no level of its own, so only
+    its runner qualifies then.
+    """
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+
+    if not permissions_enabled or user_id in (None, RESERVED_USER_LOCAL):
+        return True
+    if level is not None and level >= LEVEL_OWNER:
+        return True
+    from omnigent.runner.identity import token_bound_runner_id
+
+    token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+    return bool(token and conv.runner_id and token_bound_runner_id(token) == conv.runner_id)
 
 
 def _project_levels(
@@ -2571,10 +2600,13 @@ def register_core_routes(
                             # twice.
                             init_body = await with_execution_source(
                                 await session_init_payload_with_window(
-                                    build_runner_session_init_payload(
+                                    await with_mcp_project_disabled(
+                                        build_runner_session_init_payload(
+                                            conv,
+                                            server_version=VERSION,
+                                            suppress_recovery_turn=True,
+                                        ),
                                         conv,
-                                        server_version=VERSION,
-                                        suppress_recovery_turn=True,
                                     ),
                                     conv,
                                 ),
@@ -3518,6 +3550,7 @@ def register_core_routes(
         include_live_status: bool = Query(default=True),
         refresh_state: bool = Query(default=False),
         include_usage: bool = Query(default=True),
+        include_mcp_project_disabled: bool = Query(default=False),
     ) -> SessionResponse:
         """
         Return a session snapshot: identity, status, and committed
@@ -3553,6 +3586,10 @@ def register_core_routes(
             stale AP-process caches. Browser reload/bind requests use
             this to recover from fixed bugs without restarting the AP
             server.
+        :param include_mcp_project_disabled: When ``True``, add the session's
+            project MCP disables for its next harness launch. Only the session
+            owner and its bound runner receive them; the field is left out
+            otherwise, and while no MCP harness family is active.
         :returns: The matching :class:`SessionResponse`.
         :raises OmnigentError: 404 if no session exists.
         """
@@ -3594,6 +3631,14 @@ def register_core_routes(
             request=request,
         )
         snapshot.side_chat_allowed = side_chat_ok
+        if include_mcp_project_disabled and _launches_session(
+            request,
+            user_id,
+            access.level,
+            conv,
+            permissions_enabled=permission_store is not None,
+        ):
+            snapshot.mcp_project_disabled = await project_mcp_disabled_for(conv)
         from omnigent.factory.role_launch import (
             ROLE_CONTINUATION_SOURCE_LABEL_KEY,
             role_requires_approval,
@@ -5624,13 +5669,16 @@ def register_core_routes(
                             "/v1/sessions",
                             json=await with_execution_source(
                                 await session_init_payload_with_window(
-                                    build_runner_session_init_payload(
-                                        conv,
-                                        server_version=VERSION,
-                                        suppress_recovery_turn=(
-                                            suppress_recovery_turn
-                                            or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                                    await with_mcp_project_disabled(
+                                        build_runner_session_init_payload(
+                                            conv,
+                                            server_version=VERSION,
+                                            suppress_recovery_turn=(
+                                                suppress_recovery_turn
+                                                or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                                            ),
                                         ),
+                                        conv,
                                     ),
                                     conv,
                                 ),
