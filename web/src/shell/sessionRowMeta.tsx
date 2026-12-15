@@ -1,4 +1,3 @@
-import AntigravityColor from "@lobehub/icons/es/Antigravity/components/Color";
 import DevinColor from "@lobehub/icons/es/Devin/components/Color";
 import KiroColor from "@lobehub/icons/es/Kiro/components/Color";
 import {
@@ -121,12 +120,10 @@ export function SessionUpdatedLabel({ updatedAt }: { updatedAt: number }) {
   return relativeTime(updatedAt * 1000, now.getTime());
 }
 
-// Brand-color glyphs for harnesses ComposerAgentIcon draws in mono. Claude and Codex
-// are already in color there; Kimi's color mark is white-on-dark, and Cursor,
-// OpenCode, Pi and Goose have none.
+// Brand-color glyphs for harnesses ComposerAgentIcon still draws in mono.
 const TOOLTIP_COLOR_ICONS: Partial<
   Record<NativeCodingAgentIconKind, ComponentType<{ size?: number; className?: string }>>
-> = { antigravity: AntigravityColor, devin: DevinColor, kiro: KiroColor };
+> = { devin: DevinColor, kiro: KiroColor };
 
 // The session's harness glyph. `withFallback` draws the agent's generic icon for
 // sessions without a known harness, the way project rows fall back to a folder.
