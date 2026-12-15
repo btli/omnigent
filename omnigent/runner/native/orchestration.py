@@ -7561,6 +7561,7 @@ async def _auto_create_antigravity_terminal(
         **await asyncio.to_thread(
             seed_isolated_agy_home,
             bridge_dir,
+            workspace=workspace,
         ),
     }
     startup_instructions = await _native_startup_instructions(
