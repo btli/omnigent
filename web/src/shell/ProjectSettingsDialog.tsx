@@ -48,6 +48,7 @@ import {
 } from "@/lib/projectLaunchPreferences";
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import { AgentHarnessPicker } from "./NewChatDialog";
+import { ProjectMcpDisabledField } from "./ProjectMcpDisabledField";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
 /** Select sentinel for "no default" — Radix Select can't hold an empty value. */
@@ -734,6 +735,14 @@ export function ProjectSettingsDialog({
               onEnabledChange={reportFactoryEnabled}
               onPendingChange={setFactoryPending}
               disabled={updateConfig.isPending}
+            />
+          )}
+
+          {projectId !== null && (
+            <ProjectMcpDisabledField
+              projectId={projectId}
+              hostId={modelCatalogHostId}
+              onDropdownOpenChange={onDropdownOpenChange}
             />
           )}
 
