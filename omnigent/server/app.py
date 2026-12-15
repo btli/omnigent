@@ -7215,6 +7215,7 @@ def create_app(
                     else None
                 ),
                 chrome_browser_profile_setup_enabled=chrome_browser_profile_setup_enabled,
+                feature_flags=resolved_feature_flags,
             ),
             prefix="/v1",
             tags=["hosts"],
