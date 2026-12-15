@@ -94,6 +94,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "github_read_budget": True,
         "inbox_subagent_read_only": False,
         "host_stats": False,
+        "a2ui": False,
     }
 
 
