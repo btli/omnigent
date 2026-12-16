@@ -5171,8 +5171,9 @@ class HostProcess:
                 models=with_source(devin_models),
             )
 
-        if harness == "antigravity-native":
+        if harness in ("antigravity-native", "antigravity-acp"):
             # agy accepts only its own catalog ids, so agy itself is asked (see models.py).
+            # Its ACP row resolves the same credentials, so it shares the catalog.
             try:
                 from omnigent.harnesses.antigravity_native.models import agy_model_options
 
