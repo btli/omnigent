@@ -36,7 +36,6 @@ class Feature(StrEnum):
     SIBLING_ROOM_PRECHECK = "sibling_room_precheck"
     PEER_SESSION_MESSAGING = "peer_session_messaging"
     CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
-    WORKSPACE_UPLOAD = "workspace_upload"
     USAGE_PAGE = "usage_page"
     HARNESS_INSTALL = "harness_install"
     MCP_DISABLED_SERVERS = "mcp_disabled_servers"
@@ -104,9 +103,8 @@ class Feature(StrEnum):
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
+    INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
     HOST_STATS = "host_stats"
-    A2UI = "a2ui"
-    DESKTOP_VIEWER = "desktop_viewer"
 
 
 class FeatureIntent(StrEnum):
@@ -381,12 +379,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.15.0",
         frontend_visible=False,
-    ),
-    FeatureDefinition(
-        feature=Feature.WORKSPACE_UPLOAD,
-        description="Resumable uploads into session workspaces",
-        owner="server",
-        review_by_release="0.20.0",
     ),
     FeatureDefinition(
         feature=Feature.USAGE_PAGE,
@@ -762,19 +754,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
-        feature=Feature.A2UI,
-        description="Let agents render interactive A2UI surfaces in the transcript",
-        owner="server",
-        review_by_release="0.29.0",
-    ),
-    FeatureDefinition(
-        feature=Feature.DESKTOP_VIEWER,
+        feature=Feature.INBOX_SUBAGENT_READ_ONLY,
         description=(
-            "Let a host's owner watch and drive the host's VNC desktop from a session's "
-            "Desktop view"
+            "Read each mirrored sub-agent's session in the Inbox, so its approvals can't be "
+            "answered there while the sub-agent is read-only"
         ),
-        owner="server",
-        review_by_release="0.30.0",
+        owner="web",
+        review_by_release="0.33.0",
     ),
 )
 
