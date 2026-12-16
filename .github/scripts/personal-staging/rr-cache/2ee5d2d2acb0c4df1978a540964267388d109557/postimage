@@ -298,6 +298,7 @@ import { consumeProjectRename, useProjectActionStore } from "./projectCommands/p
 import { ProjectRowIcon } from "./ProjectPicker";
 import { ProjectAppearanceButton } from "@/components/ProjectIconPicker";
 import { LucideProjectIcon } from "@/components/LucideProjectIcon";
+import { Badge } from "@/components/ui/badge";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 import { sessionQueryOptions, useActiveRootSessionId } from "@/hooks/useSession";
@@ -564,16 +565,10 @@ const SCROLLBAR_HIDE_DELAY_MS = 700;
 // ``useProjects()`` subscription. Keeps row renders O(1) and avoids spinning up
 // a query observer per row (which would also re-run on every project mutation).
 const ProjectNamesContext = createContext<Map<string, string>>(new Map());
-<<<<<<<
-// Maps a first-class project id → its chosen emoji icon (only projects that
-// have one), sharing the names map lookup for the pinned flyout and session tooltip.
-const ProjectIconsContext = createContext<Map<string, string>>(new Map());
-=======
 // Maps a first-class project id → its mark (only projects with an emoji or
 // color), sharing the same list-level lookup as the names map so a row can
 // surface the real project glyph in the pinned flyout without its own query.
 const ProjectMarksContext = createContext<Map<string, ProjectAppearance>>(new Map());
->>>>>>>
 const HostsByIdContext = createContext<ReadonlyMap<string, Host>>(new Map());
 // The filter menu's "Show" toggles: which optional metadata each row renders.
 const SidebarShowContext = createContext<readonly SidebarShowField[]>([]);
@@ -4792,7 +4787,7 @@ function ConversationList({
                                   SIDEBAR_ROW,
                                   SIDEBAR_HOVER_HIGHLIGHT,
                                   "flex items-center text-foreground",
-                                  temporarySharedProject && "w-full pr-8 mobile-app:pr-2",
+                                  temporarySharedProject && "w-full pr-28 mobile-app:pr-2",
                                   sharedProjectHomeActive(project) && SIDEBAR_ACTIVE_HIGHLIGHT,
                                 )}
                                 onClick={(event) => {
@@ -4830,25 +4825,23 @@ function ConversationList({
                                 >
                                   <Tooltip>
                                     <TooltipTrigger asChild>
-                                      <Button
-                                        type="button"
-                                        variant="ghost"
-                                        size="icon-xs"
-                                        aria-label="Show projects shared with you"
-                                        className="text-muted-foreground"
-                                        onClick={(event) => {
-                                          event.preventDefault();
-                                          event.stopPropagation();
-                                          onOwnerFilterChange("all");
-                                        }}
+                                      <Badge
+                                        asChild
+                                        className="border-transparent bg-[var(--sidebar-active)] text-[var(--sidebar-active-foreground)]"
                                       >
-                                        <UsersIcon
-                                          aria-label="Shared project"
-                                          className="size-3.5"
-                                        />
-                                      </Button>
+                                        <button
+                                          type="button"
+                                          onClick={(event) => {
+                                            event.preventDefault();
+                                            event.stopPropagation();
+                                            onOwnerFilterChange("all");
+                                          }}
+                                        >
+                                          Show shared
+                                        </button>
+                                      </Badge>
                                     </TooltipTrigger>
-                                    <TooltipContent>Show projects shared with you</TooltipContent>
+                                    <TooltipContent>Show projects shared with me</TooltipContent>
                                   </Tooltip>
                                 </div>
                               </div>
@@ -7573,17 +7566,15 @@ function ConversationRowImpl({
   // Mobile has no hover flyout; the native `title` is used instead.
   const projectFlyoutName = !isMobile && !groupingUi && isPinned ? currentProject : null;
   const hoverOpenDelay = projectFlyoutName ? 150 : 1000;
-<<<<<<<
-  // First-class projects can carry a chosen emoji; label-only projects have
-  // none, so the project icon falls back to the folder glyph.
-  const projectIconsById = useContext(ProjectIconsContext);
-  const projectIcon =
-=======
   // First-class projects can carry an emoji or color; label-only projects have
   // neither, so the flyout falls back to the muted folder glyph for those.
   const projectMarksById = useContext(ProjectMarksContext);
+  // The session tooltip shows the mark's emoji, if any, beside the project name.
+  const projectIcon =
+    conversation.project_id != null
+      ? (projectMarksById.get(conversation.project_id)?.icon ?? null)
+      : null;
   const projectFlyoutMark =
->>>>>>>
     conversation.project_id != null
       ? (projectMarksById.get(conversation.project_id) ?? null)
       : null;
@@ -7691,11 +7682,7 @@ function ConversationRowImpl({
     enclosingFolder !== null && sessionBelongsToProject(conversation, enclosingFolder, viewerId);
   const metaProject =
     show.includes("project") && !inOwnProjectFolder && currentProject !== null
-<<<<<<<
       ? { name: currentProject, icon: projectFlyoutMark?.icon ?? null }
-=======
-      ? { name: currentProject, icon: projectIcon }
->>>>>>>
       : null;
   const metaEnvironment = show.includes("environment")
     ? {
@@ -8318,12 +8305,16 @@ function ConversationRowImpl({
     >
       <ContextMenuTrigger asChild>
         <div
+          data-testid={inPanel ? undefined : "conversation-row-controls"}
           className={cn(
             "flex items-center gap-0.5",
             !inPanel && "-translate-y-1/2 absolute right-1",
             !inPanel && overlayTop,
             !inPanel && "group-has-[[data-session-shortcut-hint]]:hidden",
-            !inPanel && narrowActions && "md:pointer-events-none",
+            !inPanel && "md:pointer-events-none",
+            !inPanel &&
+              !narrowActions &&
+              "md:group-hover:pointer-events-auto md:group-has-[:focus-visible]:pointer-events-auto md:group-has-[[data-testid=conversation-actions][aria-expanded=true]]:pointer-events-auto",
           )}
         >
           {/* Archived rows omit the pin entirely: pinning is meaningless there
@@ -8717,7 +8708,7 @@ function ConversationRowImpl({
       id={flyoutId}
       title={conversation.title ?? conversation.id}
       projectName={projectFlyoutName}
-      projectIcon={projectFlyoutIcon}
+      projectMark={projectFlyoutMark}
       gitBranch={gitBranch}
       hasError={sessionState?.kind === "error"}
       shared={sharing}
@@ -8802,7 +8793,6 @@ function ConversationRowImpl({
         closeDelay={150}
       >
         <HoverCardTrigger asChild>{rowContents}</HoverCardTrigger>
-<<<<<<<
         {narrowActions && pointerFlyout ? (
           <HoverCardContent
             asChild
@@ -8824,19 +8814,6 @@ function ConversationRowImpl({
               {flyoutExpanded && flyoutDetails}
             </div>
           </HoverCardContent>
-=======
-        {projectFlyoutName ? (
-          <PinnedProjectFlyoutContent
-            id={flyoutId}
-            title={conversation.title ?? conversation.id}
-            projectName={projectFlyoutName}
-            projectMark={projectFlyoutMark}
-            gitBranch={gitBranch}
-            hasError={sessionState?.kind === "error"}
-            shared={sharing}
-            familyDetail={familyDetail}
-          />
->>>>>>>
         ) : (
           flyoutDetails
         )}
