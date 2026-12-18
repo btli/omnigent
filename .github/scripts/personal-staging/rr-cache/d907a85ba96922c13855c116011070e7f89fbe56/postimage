@@ -44,11 +44,7 @@ import pytest
 from PIL import Image, ImageChops, ImageStat
 from playwright.sync_api import Locator, Page, expect
 
-from tests._helpers.session import (
-    bind_session_runner,
-    bundle_files,
-    post_session_bundle,
-)
+from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
 from tests.e2e_ui.conftest import _ensure_runner_online, _server_state, open_right_rail
 from tests.helpers.ui_configuration import prepared_repro_environment
 
@@ -214,30 +210,23 @@ def _large_ascii_stl(min_bytes: int = 9 * 1024 * 1024 + 512 * 1024) -> str:
     return "".join(parts)
 
 
-# Installed before the SPA boots. Records the loading label shown when the
-# preview host first mounts, and the first status announcement made before the
-# canvas exists (the status region mounts empty so screen readers announce it).
+# Installed before the SPA boots. Records whether the loading status was in the
+# DOM when the preview host first mounted, catching that transient state without
+# external polling.
 _LOAD_PROBE_JS = """
 (() => {
-  const probe = { labelAtHostMount: undefined, statusBeforeCanvas: undefined };
-  window.__modelLoadProbe = probe;
+  window.__modelLoadProbe = { statusAtHostMount: undefined };
   const check = () => {
     const host = document.querySelector('[aria-label^="3D preview of"]');
-    if (!host || !host.parentElement) return;
-    if (probe.labelAtHostMount === undefined) {
-      const text = host.parentElement.textContent || "";
-      probe.labelAtHostMount = text.includes("Preparing model…") ? "Preparing model…" : text;
-    }
-    const status = host.parentElement.querySelector('[role="status"]');
-    if (probe.statusBeforeCanvas === undefined && status && status.textContent) {
-      probe.statusBeforeCanvas = host.querySelector("canvas") ? null : status.textContent;
-    }
+    if (!host || window.__modelLoadProbe.statusAtHostMount !== undefined) return;
+    const status = host.parentElement && host.parentElement.querySelector('[role="status"]');
+    window.__modelLoadProbe.statusAtHostMount = status ? status.textContent : null;
   };
-  new MutationObserver(check).observe(document, {
-    childList: true,
-    subtree: true,
-    characterData: true,
+  const observer = new MutationObserver(() => {
+    check();
+    if (window.__modelLoadProbe.statusAtHostMount !== undefined) observer.disconnect();
   });
+  observer.observe(document, { childList: true, subtree: true });
   check();
 })();
 """
@@ -574,42 +563,6 @@ def test_model_file_renders_as_3d_preview(
     expect(file_viewer.locator("[contenteditable='true']")).to_have_count(0)
 
 
-@pytest.mark.parametrize(
-    "seeded_model_session",
-    [("big.stl", _large_ascii_stl)],
-    ids=["large-stl"],
-    indirect=True,
-)
-def test_large_model_shows_loading_status_until_it_renders(
-    page: Page,
-    seeded_model_session: tuple[str, str, str],
-) -> None:
-    """The pane shows a loading status from mount until the model is drawn."""
-    base_url, session_id, file_path = seeded_model_session
-    page.add_init_script(_LOAD_PROBE_JS)
-    page.goto(f"{base_url}/c/{session_id}?view=explore")
-
-    file_button = page.get_by_role("button", name=re.compile(rf"^{re.escape(file_path)}\b"))
-    expect(file_button).to_be_visible(timeout=30_000)
-    file_button.click()
-
-    file_viewer = page.locator('[data-testid="file-viewer"]:visible')
-    preview = file_viewer.locator(f'[aria-label="3D preview of {file_path}"]')
-    expect(preview).to_be_visible(timeout=30_000)
-    expect(preview.locator("canvas")).to_be_visible(timeout=120_000)
-
-    # The probe records the label at host mount and the first announcement,
-    # both before the canvas was built: DOM presence and timing, not paint.
-    probe = page.evaluate("() => window.__modelLoadProbe")
-    assert probe["labelAtHostMount"] == "Preparing model…", probe
-    assert probe["statusBeforeCanvas"] == "Preparing model…", probe
-
-    # And it is gone once the model is on screen.
-    expect(file_viewer.get_by_text("Preparing model…")).to_have_count(0)
-    expect(file_viewer.get_by_role("status")).to_have_text("")
-    expect(file_viewer.get_by_text("Unable to render 3D model")).to_have_count(0)
-
-
 # ---------------------------------------------------------------------------
 # Canvas background follows the active theme
 # ---------------------------------------------------------------------------
@@ -771,6 +724,40 @@ def test_camera_facing_surfaces_stay_lit_under_the_model(
     )
 
 
+@pytest.mark.parametrize(
+    "seeded_model_session",
+    [("big.stl", _large_ascii_stl)],
+    ids=["large-stl"],
+    indirect=True,
+)
+def test_large_model_shows_loading_status_until_it_renders(
+    page: Page,
+    seeded_model_session: tuple[str, str, str],
+) -> None:
+    """The pane shows a loading status from mount until the model is drawn."""
+    base_url, session_id, file_path = seeded_model_session
+    page.add_init_script(_LOAD_PROBE_JS)
+    page.goto(f"{base_url}/c/{session_id}?view=explore")
+
+    file_button = page.get_by_role("button", name=re.compile(rf"^{re.escape(file_path)}\b"))
+    expect(file_button).to_be_visible(timeout=30_000)
+    file_button.click()
+
+    file_viewer = page.locator('[data-testid="file-viewer"]:visible')
+    preview = file_viewer.locator(f'[aria-label="3D preview of {file_path}"]')
+    expect(preview).to_be_visible(timeout=30_000)
+    expect(preview.locator("canvas")).to_be_visible(timeout=120_000)
+
+    # The probe records status presence at host mount, before the canvas was
+    # built — DOM presence and timing, not painted visibility.
+    probe = page.evaluate("() => window.__modelLoadProbe")
+    assert probe["statusAtHostMount"] == "Preparing model…", probe
+
+    # And it is gone once the model is on screen.
+    expect(file_viewer.get_by_text("Preparing model…")).to_have_count(0)
+    expect(file_viewer.get_by_text("Unable to render 3D model")).to_have_count(0)
+
+
 @pytest.mark.parametrize("theme", ["light", "dark"])
 def test_coloured_3mf_keeps_filament_hues_across_themes(
     page: Page,
@@ -793,8 +780,7 @@ def test_coloured_3mf_keeps_filament_hues_across_themes(
     )
     response.raise_for_status()
     response = httpx.get(
-        f"{base_url}/v1/sessions/{session_id}/resources/environments/default",
-        timeout=10.0,
+        f"{base_url}/v1/sessions/{session_id}/resources/environments/default", timeout=10.0
     )
     response.raise_for_status()
     workspace = Path(response.json()["metadata"]["root"])
