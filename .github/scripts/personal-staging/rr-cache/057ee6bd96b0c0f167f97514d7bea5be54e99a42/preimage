@@ -13,7 +13,6 @@
 // all released so repeatedly opening model files can't leak GPU memory.
 
 import { useEffect, useRef, useState } from "react";
-import { flushSync } from "react-dom";
 import * as THREE from "three";
 import { TrackballControls } from "three/examples/jsm/controls/TrackballControls.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
@@ -21,15 +20,12 @@ import { ThreeMFLoader } from "three/examples/jsm/loaders/3MFLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
-import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import {
   fetchWorkspaceFileBytes,
   type FileContentResponse,
   fileContentToBlob,
-  type WorkspaceFileDownloadProgress,
 } from "@/hooks/useFileContent";
-import { formatBytes } from "./fileStatusUtils";
 import { applyThreeMfColors } from "./threeMfColors";
 import {
   type ModelFormat,
@@ -48,6 +44,32 @@ interface ParsedModel {
 }
 
 const GENERIC_MODEL_ERROR = "Unable to render 3D model.";
+
+// Resolves after the next painted frame, so the loading status is on screen before
+// a synchronous parse blocks the page. Hidden tabs run no frames: parse at once.
+function afterNextPaint(): Promise<void> {
+  if (document.visibilityState === "hidden") return Promise.resolve();
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => {
+      setTimeout(resolve, 0);
+    });
+  });
+}
+
+// Shown over the empty canvas host from mount until the first frame renders or
+// the load fails; downloading, parsing and building a large model can take seconds.
+function ModelLoadingOverlay() {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-background/80 p-8 text-center text-muted-foreground text-ui"
+    >
+      <Spinner className="size-5" aria-hidden="true" />
+      <span>Preparing model…</span>
+    </div>
+  );
+}
 const MODEL_SIZE_ERROR = "Model exceeds the 256 MiB preview limit — download it to view.";
 const EXTERNAL_GLTF_ERROR =
   "This glTF references external files, which preview does not support yet — download it to view.";
@@ -60,91 +82,70 @@ class ExternalGltfResourceError extends Error {
 }
 
 interface GltfDocument {
-  buffers?: { uri?: unknown }[];
-  images?: { uri?: unknown }[];
+  buffers?: unknown[];
+  images?: unknown[];
 }
 
-function gltfDocument(buffer: ArrayBuffer): GltfDocument {
+const GLB_MAGIC = 0x46546c67;
+const GLB_JSON_CHUNK = 0x4e4f534a;
+
+function isGlbBuffer(buffer: ArrayBuffer): boolean {
+  return buffer.byteLength >= 4 && new DataView(buffer).getUint32(0, true) === GLB_MAGIC;
+}
+
+/**
+ * Walks GLB chunks the way GLTFLoader does. It keeps the last JSON chunk it
+ * sees, so a second one would swap in a document this check never read.
+ */
+function glbJsonChunk(buffer: ArrayBuffer): Uint8Array {
   const view = new DataView(buffer);
-  let jsonBytes: Uint8Array;
-  if (buffer.byteLength >= 20 && view.getUint32(0, true) === 0x46546c67) {
-    const jsonLength = view.getUint32(12, true);
-    const jsonType = view.getUint32(16, true);
-    if (jsonType !== 0x4e4f534a || 20 + jsonLength > buffer.byteLength) {
-      throw new Error("Invalid GLB JSON chunk");
+  const contentsLength = view.getUint32(8, true) - 12;
+  let json: Uint8Array | null = null;
+  for (let index = 0; index < contentsLength;) {
+    const length = view.getUint32(12 + index, true);
+    if (view.getUint32(16 + index, true) === GLB_JSON_CHUNK) {
+      if (index !== 0) throw new Error("GLB must have exactly one JSON chunk, first");
+      json = new Uint8Array(buffer, 20, length);
     }
-    jsonBytes = new Uint8Array(buffer, 20, jsonLength);
-  } else {
-    jsonBytes = new Uint8Array(buffer);
+    index += 8 + length;
   }
-  return JSON.parse(new TextDecoder().decode(jsonBytes).replace(/^\uFEFF/, "")) as GltfDocument;
+  if (!json) throw new Error("GLB has no JSON chunk");
+  return json;
 }
 
-function assertSelfContainedGltf(buffer: ArrayBuffer): void {
-  const document = gltfDocument(buffer);
-  const references = [...(document.buffers ?? []), ...(document.images ?? [])];
-  if (references.some(({ uri }) => typeof uri === "string" && !/^data:/i.test(uri))) {
-    throw new ExternalGltfResourceError();
-  }
+function gltfDocument(buffer: ArrayBuffer, isGlb: boolean): GltfDocument {
+  const jsonBytes = isGlb ? glbJsonChunk(buffer) : new Uint8Array(buffer);
+  return JSON.parse(new TextDecoder().decode(jsonBytes)) as GltfDocument;
 }
 
-// What the loading overlay shows until the first render or an error.
-type LoadState =
-  ({ phase: "downloading" } & WorkspaceFileDownloadProgress) | { phase: "processing" };
-
-function initialLoadState(data: FileContentResponse): LoadState {
-  return data.truncated
-    ? { phase: "downloading", receivedBytes: 0, totalBytes: null }
-    : { phase: "processing" };
+// Same test as three's LoaderUtils.resolveURL. Anything else it resolves against
+// the loader path, which parseModel keeps empty.
+function isDataUri(uri: unknown): boolean {
+  return typeof uri === "string" && /^data:.*,.*$/i.test(uri);
 }
 
-function loadLabel(state: LoadState): string {
-  return state.phase === "downloading" ? "Downloading model…" : "Preparing model…";
+function entryField(entry: unknown, field: string): unknown {
+  return typeof entry === "object" && entry !== null
+    ? (entry as Record<string, unknown>)[field]
+    : null;
 }
 
-function downloadDetail({ receivedBytes, totalBytes }: WorkspaceFileDownloadProgress) {
-  if (totalBytes !== null && receivedBytes <= totalBytes) {
-    const percent = Math.floor((receivedBytes / totalBytes) * 100);
-    return {
-      percent,
-      detail: `${percent}% · ${formatBytes(receivedBytes)} of ${formatBytes(totalBytes)}`,
-    };
-  }
-  return {
-    percent: null,
-    detail: receivedBytes > 0 ? `${formatBytes(receivedBytes)} received` : null,
-  };
-}
-
-// Resolves after the next paint, so a status change shows before a long synchronous parse.
-function afterNextPaint(): Promise<void> {
-  // A hidden tab never paints; waiting would only defer the parse until the user returns.
-  if (document.visibilityState === "hidden") return Promise.resolve();
-  return new Promise((resolve) => {
-    requestAnimationFrame(() => setTimeout(resolve, 0));
+/**
+ * GLTFLoader resolves any other buffer or image `uri` (relative, empty, null or
+ * a number) against the app origin and fetches it with the user's credentials.
+ * Only GLB buffer 0 (the BIN chunk) and bufferView-backed images may omit one.
+ */
+function assertSelfContainedGltf(buffer: ArrayBuffer, isGlb: boolean): void {
+  const document = gltfDocument(buffer, isGlb);
+  const externalBuffer = (document.buffers ?? []).some((entry, index) => {
+    const uri = entryField(entry, "uri");
+    return !isDataUri(uri) && !(isGlb && index === 0 && uri === undefined);
   });
-}
-
-function ModelLoadingOverlay({ state }: { state: LoadState }) {
-  const { percent, detail } =
-    state.phase === "downloading" ? downloadDetail(state) : { percent: null, detail: null };
-  return (
-    <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-background/80 p-8 text-center text-muted-foreground text-ui">
-      <Spinner className="size-5" aria-hidden="true" />
-      {/* Announced through the viewer's live region; this copy is visual only. */}
-      <p aria-hidden="true">{loadLabel(state)}</p>
-      {percent !== null && (
-        // The shared Progress wrapper drives only the bar, so the ARIA value is set here.
-        <Progress
-          value={percent}
-          aria-valuenow={percent}
-          className="w-48 max-w-full"
-          aria-label="Model download progress"
-        />
-      )}
-      {detail && <p className="tabular-nums">{detail}</p>}
-    </div>
-  );
+  const externalImage = (document.images ?? []).some((entry) => {
+    const uri = entryField(entry, "uri");
+    return !isDataUri(uri) && !(uri === undefined && entryField(entry, "bufferView") !== undefined);
+  });
+  if (externalBuffer || externalImage) throw new ExternalGltfResourceError();
 }
 
 function modelErrorMessage(error: unknown): string {
@@ -191,13 +192,17 @@ export async function parseModel(
     return { object, stlMaterial: material };
   }
   if (format === "3mf") {
-    const object = new ThreeMFLoader().parse(applyThreeMfColors(buffer));
+<<<<<<<
+    const object = new ThreeMFLoader().parse(buffer);
     object.rotation.x = -Math.PI / 2;
     return { object, stlMaterial: null };
+=======
+    return { object: new ThreeMFLoader().parse(applyThreeMfColors(buffer)), stlMaterial: null };
+>>>>>>>
   }
   if (format === "gltf") {
-    assertSelfContainedGltf(buffer);
-    const isGlb = buffer.byteLength >= 4 && new DataView(buffer).getUint32(0, true) === 0x46546c67;
+    const isGlb = isGlbBuffer(buffer);
+    assertSelfContainedGltf(buffer, isGlb);
     const data = isGlb ? buffer : new TextDecoder().decode(buffer);
     return new Promise((resolve, reject) => {
       new GLTFLoader().parse(
@@ -373,14 +378,8 @@ export function ModelViewer({
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [loadState, setLoadState] = useState<LoadState | null>(() => initialLoadState(data));
-  // Screen readers skip text a live region already holds when it mounts. A mount from a
-  // click flushes effects in the same task, so the label waits for the next task.
-  const [liveRegionReady, setLiveRegionReady] = useState(false);
-  useEffect(() => {
-    const timer = setTimeout(() => setLiveRegionReady(true), 0);
-    return () => clearTimeout(timer);
-  }, []);
+  // True from mount and from each new load until its first frame is drawn.
+  const [loading, setLoading] = useState(true);
 
   // Theme comes from the app's shared next-themes source (same hook Monaco and
   // the terminal use). `mode` is a stable "light"|"dark" string, so the theme
@@ -412,13 +411,13 @@ export function ModelViewer({
     // extension still selects the right loader here.
     const format = getModelFormat(path, data.content_type);
     if (!format) {
-      setLoadState(null);
       setErrorMessage(GENERIC_MODEL_ERROR);
+      setLoading(false);
       return;
     }
 
     setErrorMessage(null);
-    setLoadState(initialLoadState(data));
+    setLoading(true);
 
     let disposed = false;
     const abortController = new AbortController();
@@ -445,34 +444,18 @@ export function ModelViewer({
       // cleanup return also calls teardownScene, which is idempotent.
       teardownScene(res);
       if (resRef.current === res) resRef.current = null;
-      if (!disposed) {
-        setLoadState(null);
-        setErrorMessage(message);
-      }
+      if (!disposed) setErrorMessage(message);
     };
 
-    let shownProgress: number | string | null = null;
     const load = async () => {
       try {
         // The JSON envelope is sufficient for ordinary files. A truncated
         // envelope means the model crossed the server read cap, so use the
         // existing uncapped download stream instead.
         const buffer = data.truncated
-          ? await fetchWorkspaceFileBytes(conversationId, path, {
-              signal: abortController.signal,
-              onProgress: (progress) => {
-                // Re-render per visible percent (or byte count when the total is unknown), not per chunk.
-                const { percent, detail } = downloadDetail(progress);
-                const shown = percent ?? detail;
-                if (disposed || shown === shownProgress) return;
-                shownProgress = shown;
-                setLoadState({ phase: "downloading", ...progress });
-              },
-            })
+          ? await fetchWorkspaceFileBytes(conversationId, path, { signal: abortController.signal })
           : await fileContentToBlob(data).arrayBuffer();
         if (disposed) return;
-        // Commit and paint "Preparing model…" before the parse blocks the main thread.
-        flushSync(() => setLoadState({ phase: "processing" }));
         await afterNextPaint();
         if (disposed) return;
 
@@ -531,6 +514,8 @@ export function ModelViewer({
           renderer.render(res.scene, camera);
         };
         render();
+        // A stale load (unmounted or switched away) must not clear the next one's status.
+        if (!disposed) setLoading(false);
 
         const onResize = () => {
           const r = container.getBoundingClientRect();
@@ -542,7 +527,6 @@ export function ModelViewer({
         };
         res.resizeObserver = new ResizeObserver(onResize);
         res.resizeObserver.observe(container);
-        setLoadState(null);
       } catch (error) {
         fail(modelErrorMessage(error));
       }
@@ -570,10 +554,7 @@ export function ModelViewer({
         aria-label={`3D preview of ${filename}`}
         className="absolute inset-0 cursor-grab active:cursor-grabbing"
       />
-      <p role="status" className="sr-only">
-        {liveRegionReady && loadState ? loadLabel(loadState) : ""}
-      </p>
-      {loadState && <ModelLoadingOverlay state={loadState} />}
+      {loading && !errorMessage && <ModelLoadingOverlay />}
       {errorMessage && (
         <div className="absolute inset-0 flex items-center justify-center bg-background/80 p-8 text-center text-muted-foreground text-ui">
           {errorMessage}

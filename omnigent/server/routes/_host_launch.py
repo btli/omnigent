@@ -226,7 +226,14 @@ def resolve_host_owner(
         owned by a different user and the caller is not allowlisted for
         it.
     """
-    return require_host_owner(host_store.get_host(host_id), user_id=user_id)
+    host = host_store.get_host(host_id)
+    if host is not None and user_id is not None and host.user_id != user_id:
+        allowlist = (
+            launch_allowlist if launch_allowlist is not None else resolve_host_launch_allowlist()
+        )
+        if (host_id, user_id) in allowlist:
+            return host
+    return require_host_owner(host, user_id=user_id)
 
 
 def require_host_owner(host: Host | None, *, user_id: str | None) -> Host:
@@ -234,11 +241,7 @@ def require_host_owner(host: Host | None, *, user_id: str | None) -> Host:
     if host is None:
         raise HTTPException(status_code=404, detail="host not found")
     if user_id is not None and host.user_id != user_id:
-        allowlist = (
-            launch_allowlist if launch_allowlist is not None else resolve_host_launch_allowlist()
-        )
-        if (host_id, user_id) not in allowlist:
-            raise HTTPException(status_code=403, detail="not your host")
+        raise HTTPException(status_code=403, detail="not your host")
     return host
 
 
