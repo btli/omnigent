@@ -34,6 +34,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
     ensure_agy_feedback_survey_disabled,
     ensure_agy_onboarding_complete,
     inject_user_message_via_tui,
+    interrupt_turn_via_tui,
     prepare_bridge_dir,
     read_bridge_state,
     read_tmux_info,
@@ -2086,6 +2087,30 @@ def test_submit_key_is_held_back_when_the_box_does_not_return_with_the_draft(
     assert not [typed for typed in agy_pane.typed if "send-keys" in typed]
 
 
+def test_stop_while_waiting_for_the_box_after_the_paste_sends_no_submit_key(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+) -> None:
+    """A stop between re-reads ends the wait at once, leaving the draft unsent."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    monkeypatch.setattr(_mod, "_DRAFT_RECHECK_TIMEOUT_S", 30.0)
+    agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE}
+    stop = threading.Event()
+    _show_frames_once_submit_starts(
+        monkeypatch, agy_pane, [_AGY_FOOTER_ONLY_PANE], on_frame=stop.set
+    )
+
+    started = time.monotonic()
+    with pytest.raises(_mod.AgyDeliveryStoppedError):
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5, stop=stop)
+
+    assert time.monotonic() - started < 5.0
+    assert not [typed for typed in agy_pane.typed if "send-keys" in typed]
+
+
 @pytest.mark.parametrize(
     ("draft_seen", "screen", "error"),
     [
@@ -2300,6 +2325,111 @@ def test_inject_user_message_via_tui_redelivers_while_account_verifying(
     inject_user_message_via_tui(bridge_dir, content=content, timeout_s=0.5)
 
     assert pastes["n"] == 2, "expected the rejected turn to be re-delivered once"
+
+
+@pytest.mark.parametrize(
+    ("stop_at", "pastes_before_stop", "submits"),
+    [
+        ("before-paste", 0, 0),
+        ("while-waiting-for-agy", 0, 0),
+        ("after-paste", 1, 0),
+        ("during-liveness-probe-before-enter", 1, 0),
+        ("after-rejected-submit", 1, 1),
+        ("during-enter-retries", 1, 1),
+        ("before-steer-fallback", 1, 1),
+    ],
+)
+def test_inject_user_message_via_tui_stops_before_submitting_a_stopped_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _fast_tmux_timeouts: None,
+    stop_at: str,
+    pastes_before_stop: int,
+    submits: int,
+) -> None:
+    """
+    A turn stopped during delivery is never submitted to agy, or re-delivered.
+
+    No further submit key is typed after the stop: not a retried Enter, nor the Enter
+    that queues a steer Alt+M left in place. After a paste the draft stays in agy's
+    input box; no key is typed to clear it. A stop after a submit key reached agy says
+    agy may hold the message.
+    """
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/ex/tmux.sock"), tmux_target="main")
+    content = "do the thing"
+    footer = "esc to cancel" if stop_at == "before-steer-fallback" else "? for shortcuts"
+    tui = {"pane": "Loading..." if stop_at == "while-waiting-for-agy" else f"> \n{footer}"}
+    stop = threading.Event()
+    typed: list[list[str]] = []
+    probes_after_paste: list[list[str]] = []
+    if stop_at == "before-paste":
+        stop.set()
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        """agy answers the first submit with its account-verification notice."""
+        del kwargs
+        if "has-session" in cmd:
+            if any("paste-buffer" in typed_cmd for typed_cmd in typed):
+                probes_after_paste.append(cmd)
+            # The second liveness probe after the paste is the last one before Enter.
+            if stop_at == "during-liveness-probe-before-enter" and len(probes_after_paste) == 2:
+                stop.set()
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "capture-pane" in cmd:
+            if stop_at == "while-waiting-for-agy":
+                stop.set()
+            return SimpleNamespace(returncode=0, stdout=tui["pane"], stderr="")
+        typed.append(cmd)
+        if "paste-buffer" in cmd:
+            tui["pane"] = f"> {content}\n{footer}"
+            if stop_at == "after-paste":
+                stop.set()
+        if cmd[-1] in ("Enter", _mod._AGY_STEER_KEY):
+            # The draft stays in the composer when agy folds the key into the paste.
+            if stop_at not in ("during-enter-retries", "before-steer-fallback"):
+                tui["pane"] = _VERIFYING_PANE
+            if stop_at != "after-paste":
+                stop.set()
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    stopped = _mod.AgyDeliveryStoppedAfterSubmitError if submits else _mod.AgyDeliveryStoppedError
+    began = time.monotonic()
+    with pytest.raises(stopped) as raised:
+        inject_user_message_via_tui(bridge_dir, content=content, timeout_s=10.0, stop=stop)
+
+    # A stop after the paste was typed, before any submit, leaves it in agy's input box.
+    left_in_box = pastes_before_stop > 0 and not submits
+    assert isinstance(raised.value, _mod.AgyDeliveryStoppedWithDraftError) is left_in_box
+
+    # A stop while agy's input box is not up yet ends the wait for it at once.
+    assert time.monotonic() - began < 5.0
+    assert sum("paste-buffer" in cmd for cmd in typed) == pastes_before_stop
+    assert len([cmd for cmd in typed if cmd[-1] in ("Enter", _mod._AGY_STEER_KEY)]) == submits
+    if stop_at in ("before-paste", "while-waiting-for-agy"):
+        assert typed == []
+
+
+def test_inject_user_message_via_tui_stops_waiting_for_a_terminal_agy_has_not_advertised(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A stopped first turn gives up at once while agy's terminal is still starting.
+
+    Its delivery holds the lock that types into agy, so waiting out the readiness
+    budget would hold up the next message.
+    """
+    monkeypatch.setattr(_mod, "_TMUX_POLL_INTERVAL_S", 0.01)
+    stop = threading.Event()
+    stop.set()
+    began = time.monotonic()
+    with pytest.raises(_mod.AgyDeliveryStoppedError):
+        inject_user_message_via_tui(
+            tmp_path / "bridge", content="do the thing", timeout_s=3.0, stop=stop
+        )
+    assert time.monotonic() - began < 1.0
 
 
 def test_inject_user_message_via_tui_raises_when_account_verification_never_clears(
@@ -4741,6 +4871,113 @@ def test_agy_turn_on_screen_reads_the_running_footer(
 def test_agy_no_turn_command_knows_only_agys_own_commands(text: str, command: bool) -> None:
     """Only agy's built-in commands run no turn; a skill or a path is a prompt."""
     assert agy_no_turn_command(text) is command
+
+
+# ---------------------------------------------------------------------------
+# Turn interrupt through agy's cancel key (interrupt_turn_via_tui)
+# ---------------------------------------------------------------------------
+
+_AGY_ESCAPE = ["tmux", "-S", _AGY_SOCKET, "send-keys", "-t", "main", "Escape"]
+
+
+_SEP = "─" * 60
+# Layouts agy draws for a running turn, each with its input box on screen.
+_AGY_RUNNING_LAYOUTS = {
+    "running-stops": _AGY_RUNNING_PANE,
+    "running-with-a-draft": f"{_SEP}\n> fix the tests\n{_SEP}\nesc to cancel",
+    "background-task-widget": _paste_pane("> ", background_widget=True, footer="esc to cancel"),
+    "activity-row-under-composer": (
+        f"> fix the tests\n{_SEP}\n>\n{_SEP}\n⣽ Running command... 3s\nesc to cancel"
+    ),
+    "sub-agent-row-under-composer": f"{_SEP}\n>\n{_SEP}\n  ⎿  Sending to agent...\nesc to cancel",
+    "queued-follow-up-row": (
+        f"{_SEP}\n>\n{_SEP}\n▸ also run lint (alt+m to send immediately)\n"
+        "Press up to edit queued messages"
+    ),
+    "wrapped-draft": _paste_pane(
+        _PASTE_COMPOSERS["wrapped-tail"], background_widget=False, footer="esc to cancel"
+    ),
+    "multi-line-draft": f"{_SEP}\n> first fix the tests\n  then run lint\n{_SEP}\nesc to cancel",
+    "unboxed-prompt": "> \nesc to cancel",
+    "two-row-status-line": (
+        f"{_SEP}\n>\n{_SEP}\nesc to cancel\n  ~/repo (main)\n  gemini-3 · 12% context"
+    ),
+}
+# Menus drawn over or instead of agy's input box, which would take Escape as their answer.
+_AGY_MENU_LAYOUTS = {
+    "approval-menu": _AGY_TOOL_APPROVAL_PANE,
+    "approval-over-footer": f"{_AGY_TOOL_APPROVAL_PANE}esc to cancel",
+    "boxed-approval-over-footer": f"{_SEP}\n{_AGY_TOOL_APPROVAL_PANE}{_SEP}\nesc to cancel",
+    "boxed-approval-without-numbers": (
+        f"Accept this file edit?\n{_SEP}\n> Yes, accept this change\n"
+        f"  No, reject this change\n{_SEP}\nesc to cancel"
+    ),
+    "approval-under-an-older-prompt-box": (
+        f"{_AGY_RUNNING_PANE[: -len('esc to cancel')]}{_AGY_TOOL_APPROVAL_PANE}esc to cancel"
+    ),
+    "menu-key-hints": (
+        f"{_SEP}\n> Allow\n  Deny\n{_SEP}\n↑/↓ Navigate · enter Confirm\nesc to cancel"
+    ),
+    "unboxed-approval-cursor": "Run this command?\n> Yes, run command\nesc to cancel",
+}
+
+
+@pytest.mark.parametrize(
+    ("screen", "reactions", "stopped", "typed"),
+    [
+        *[
+            (pane, {"Escape": _AGY_IDLE_COMPOSER_PANE}, True, [_AGY_ESCAPE])
+            for pane in _AGY_RUNNING_LAYOUTS.values()
+        ],
+        (_AGY_IDLE_COMPOSER_PANE, {}, True, []),
+        (_AGY_RUNNING_PANE, {}, False, [_AGY_ESCAPE]),
+        *[(pane, {}, False, []) for pane in _AGY_MENU_LAYOUTS.values()],
+    ],
+    ids=[*_AGY_RUNNING_LAYOUTS, "idle", "running-ignores-key", *_AGY_MENU_LAYOUTS],
+)
+def test_interrupt_turn_via_tui_presses_cancel_only_into_a_running_turn(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    screen: str,
+    reactions: dict[str, str],
+    stopped: bool,
+    typed: list[list[str]],
+) -> None:
+    """
+    Escape goes only into a running turn, and success needs agy's idle footer back.
+
+    An idle agy is already stopped. A permission menu is the interaction bridge's
+    to answer, so it gets no key and the turn counts as not stopped.
+    """
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = screen
+    agy_pane.reactions = reactions
+
+    assert interrupt_turn_via_tui(bridge_dir, timeout_s=0.05) is stopped
+    assert agy_pane.typed == typed
+
+
+def test_interrupt_turn_via_tui_never_answers_the_trust_menu(
+    tmp_path: Path, agy_pane: _FakeAgyPane
+) -> None:
+    """Escape on agy's trust menu could answer it, so the interrupt refuses and types nothing."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _AGY_TRUST_MENU_PANE
+
+    with pytest.raises(RuntimeError, match="agy is asking whether to trust"):
+        interrupt_turn_via_tui(bridge_dir)
+
+    assert agy_pane.typed == []
+
+
+def test_interrupt_turn_via_tui_has_nothing_to_stop_without_an_agy_terminal(
+    tmp_path: Path,
+) -> None:
+    """No advertised agy terminal means no turn to stop, which is not a failure."""
+    assert interrupt_turn_via_tui(tmp_path / "bridge") is None
 
 
 def _agy_settings_path(home: Path) -> Path:
