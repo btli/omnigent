@@ -1813,6 +1813,60 @@ _AGY_APPROVAL_CHOICE_RE = re.compile(r"^>?\s*\d+\.\s+(?:Yes|No)\b")
 # agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
 # Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
 _AGY_STEER_KEY = "M-m"
+# agy's own commands that open a panel or picker, change a setting, or switch the
+# conversation, without running the agent (from agy 1.5.31). Skills also resolve as
+# ``/name`` but run a turn.
+_AGY_NO_TURN_COMMANDS = frozenset(
+    {
+        "add-dir",
+        "agent",
+        "agents",
+        "artifact",
+        "changelog",
+        "clear",
+        "codesearch",
+        "config",
+        "context",
+        "copy",
+        "credentials",
+        "credits",
+        "cs",
+        "diff",
+        "effort",
+        "feedback",
+        "fork",
+        "help",
+        "hooks",
+        "keybindings",
+        "logout",
+        "memory",
+        "model",
+        "open",
+        "permissions",
+        "plugins",
+        "projects",
+        "remote-control",
+        "resume",
+        "rewind",
+        "search",
+        "settings",
+        "skills",
+        "statusline",
+        "tasks",
+        "thinking",
+        "threads",
+        "title",
+        "upgrade",
+        "usage",
+        "voice",
+    }
+)
+# ``/plugin``'s own subcommands; other text after ``/plugin`` runs agy's plugin skill.
+_AGY_PLUGIN_SUBCOMMANDS = frozenset(
+    {"disable", "disconnect", "enable", "install", "list", "uninstall"}
+)
+# ``/btw <question>`` answers a side question outside the conversation, so runs no turn.
+_AGY_SIDE_QUESTION_COMMAND = "btw"
 # agy collapses a paste carrying many line breaks into a single placeholder row
 # (``[Pasted text #1 +17 lines]``) instead of echoing the text into the composer.
 # The threshold is line-count based — ~13+ line breaks; total length does not
@@ -2267,6 +2321,51 @@ def _session_alive(socket_path: str, tmux_target: str) -> bool:
     except (subprocess.TimeoutExpired, OSError):
         return False
     return proc.returncode == 0
+
+
+def agy_terminal_alive(bridge_dir: Path) -> bool:
+    """
+    Return whether the advertised agy terminal is still running.
+
+    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
+    :returns: ``False`` when no terminal is advertised or its tmux pane is gone.
+    """
+    info = read_tmux_info(bridge_dir)
+    return info is not None and _session_alive(info["socket_path"], info["tmux_target"])
+
+
+def agy_no_turn_command(text: str) -> bool:
+    """
+    Return whether *text* is one of agy's own commands, which run no agent turn.
+
+    :param text: The message typed into agy, e.g. ``"/clear"`` or ``"/btw why?"``.
+    :returns: ``False`` for anything else, including a skill or a path such as
+        ``"/path/to/file is broken"``, or ``"/theme make it blue"``, which runs agy's
+        theme skill. ``/theme <scheme>`` takes one word.
+    """
+    words = text.split()
+    if not words or not words[0].startswith("/"):
+        return False
+    name = words[0][1:]
+    if name == "plugin":
+        return len(words) == 1 or words[1] in _AGY_PLUGIN_SUBCOMMANDS
+    if name == "theme":
+        return len(words) <= 2
+    return name in _AGY_NO_TURN_COMMANDS or name == _AGY_SIDE_QUESTION_COMMAND
+
+
+def agy_turn_on_screen(bridge_dir: Path) -> bool | None:
+    """
+    Return whether agy's pane shows a running turn.
+
+    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
+    :returns: ``None`` when no terminal is advertised or its pane cannot be read.
+    """
+    info = read_tmux_info(bridge_dir)
+    if info is None:
+        return None
+    pane = _capture_pane(info["socket_path"], info["tmux_target"])
+    return None if pane is None else _agy_turn_running(pane)
 
 
 def _paste_payload_bytes(text: str) -> bytes:
