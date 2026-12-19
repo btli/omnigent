@@ -130,7 +130,9 @@ def test_pin_without_a2ui_builds_unchanged(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert values == {
         "enabled": "false",
-        "server_extras": "all,kubernetes,openshell,microsandbox,postgres,tracing,databricks,vault,hindsight",
+        "server_extras": (
+            "all,kubernetes,openshell,microsandbox,postgres,tracing,databricks,vault,hindsight"
+        ),
         "host_extras": "all,antigravity,hindsight",
     }
     assert dockerfile.read_text() == _DOCKERFILE
