@@ -20,9 +20,9 @@ Every row runs through the shared generic wrap
 AcpExecutor` — the same code path a user-configured ``acp:<slug>`` agent uses.
 To promote a new ACP-speaking vendor CLI to a builtin harness, add one row and
 its docs; do not add a new inner module, registry entries, or a per-harness
-spawn-env builder. Rows own their auth and model selection (``OWN_AUTH``): no
-Omnigent credential or model override is wired, so a ``/model`` pick is
-rejected up front rather than silently dropped.
+spawn-env builder. Rows own their auth (``OWN_AUTH``): no Omnigent credential
+is wired. A row that sets ``forwards_model`` receives the session's model pick;
+the others run the vendor's own default model.
 
 The generic ACP spawn env is deny-by-default. Each row declares the variable
 names its CLI needs in ``env_passthrough``. Spec declarations and the host owner's
@@ -131,6 +131,7 @@ ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
         args=("agent", "stdio"),
         aliases=("grok-build",),
         env_passthrough=("XAI_API_KEY",),
+        forwards_model=True,
     ),
     # jcode (https://jcode.sh) drives ``jcode acp``. Ships via a curl
     # installer (not npm) and owns its provider/model config in
