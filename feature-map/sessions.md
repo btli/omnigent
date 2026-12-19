@@ -594,6 +594,11 @@ the header menu), and each place is a separate entry point.
   machine is offline can recover onto a new sandbox too. Only providers whose
   `/v1/info` capabilities report `accepts_session_move` are offered (not those
   that manage sandbox profiles), and none once the session has no host.
+- `failed-sandbox-placement`: the **Sandbox launch failed** banner offers
+  **Choose a sandbox** only to the session owner. It opens the existing Switch
+  host dialog for that session, where the owner chooses placement and repositories.
+  Opening or cancelling the dialog provisions nothing; recovery starts only after
+  explicit submission. A refused request stays in the dialog with its error.
 
 - `clone`: copy a session into a new workspace, including a typed `~` path.
   Participating sandbox providers require a [profile selection](sandbox-profiles.md)
@@ -741,7 +746,11 @@ the header menu), and each place is a separate entry point.
   returns. Two remembered modes, kept in this browser, decide how a space opens.
   A space opened from the Spaces page, its pin under **Spaces** in the sidebar,
   or a space link (new tab or in-app) uses the mode last chosen for that space,
-  and fills the screen if none was chosen. A session whose panel shows the space
+  and fills the screen if none was chosen. Opened from the Spaces page or a pin,
+  the page stays while the space's session is looked up (the row shows a
+  spinner), then the session opens with the space loading in its own place: the
+  side panel, or the full-screen space area. On a phone, where a space fills the
+  screen, the space's own page opens at once and shows the wait. A session whose panel shows the space
   uses the mode last chosen for that space in that session, and opens it docked
   if none was. Toggling full screen in a session's panel records the choice for
   that space and that session; the Full screen button of a space beside New

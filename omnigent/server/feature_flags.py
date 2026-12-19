@@ -115,6 +115,7 @@ class Feature(StrEnum):
     IMPORT_PROGRESS = "import_progress"
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
+    KMS_ENVELOPE_WRITES = "kms_envelope_writes"
 
 
 class FeatureIntent(StrEnum):
@@ -140,6 +141,14 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.KMS_ENVELOPE_WRITES,
+        description="Store credentials over 4096 serialized bytes with a KMS data key",
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
     FeatureDefinition(
         feature=Feature.DAYTONA_SNAPSHOT_REACTIVATION,
         description="Check and reactivate registered Daytona snapshots before sandbox creation",
@@ -619,6 +628,11 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="web",
         review_by_release="0.26.0",
     ),
+    # Sessions created while chrome_browser is on are stamped, and only they can use Mac
+    # Chrome. Others' input to a stamped tree is marked whether or not the flag is on, so it
+    # can be turned off and on again; sessions from before it was on use the embedded browser.
+    # Known gap, live wherever it's on until the server-only provenance table lands: the
+    # stamp is a label that older servers' label PATCH and agent bundles can forge.
     FeatureDefinition(
         feature=Feature.CHROME_BROWSER,
         description="Show a Chrome running on the session's host live in the workspace",
@@ -907,6 +921,24 @@ def host_chrome_agent_tools_stamp() -> bool | None:
         return False
 
 
+def chrome_browser_stamp() -> bool | None:
+    """
+    Whether ``chrome_browser`` is on right now, stamped beside the host-Chrome answer.
+
+    A runner marks desktop browser actions for the owner's Mac Chrome only while it is,
+    so a connected runner hears a live flip at its next message, with no polling.
+    ``None`` outside a server; a failing provider stamps off, the flag's default.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.CHROME_BROWSER)
+    except Exception:  # off is the safe side: it only withholds a stamp
+        _logger.warning("Couldn't read chrome_browser; stamping off", exc_info=True)
+        return False
+
+
 def github_read_budget_stamp() -> bool | None:
     """
     Whether ``github_read_budget`` is on right now, stamped on the GitHub reads a server
@@ -938,16 +970,21 @@ def github_etag_reads_stamp() -> bool | None:
         return False
 
 
-def _import_feature_enabled(feature: Feature) -> bool:
-    """A local-import gate's live value; off outside a server, and when the provider fails."""
+def _serving_feature_enabled(feature: Feature) -> bool:
+    """Read a live opt-in gate; off outside a server or when the provider fails."""
     current = _serving_feature_flags
     if current is None:
         return False
     try:
         return current().enabled(feature)
-    except Exception:  # every import gate is off unless it is known to be on
+    except Exception:
         _logger.warning("Couldn't read %s; treating it as off", feature.value, exc_info=True)
         return False
+
+
+def kms_envelope_writes_enabled() -> bool:
+    """Whether an oversized credential write may request a new KMS data key."""
+    return _serving_feature_enabled(Feature.KMS_ENVELOPE_WRITES)
 
 
 def import_progress_enabled() -> bool:
@@ -957,7 +994,7 @@ def import_progress_enabled() -> bool:
     Read on each import request, and again as the host's frames arrive, so turning it
     off stops the heartbeats of imports already running.
     """
-    return _import_feature_enabled(Feature.IMPORT_PROGRESS)
+    return _serving_feature_enabled(Feature.IMPORT_PROGRESS)
 
 
 def import_concurrent_saves_enabled() -> bool:
@@ -967,7 +1004,7 @@ def import_concurrent_saves_enabled() -> bool:
     Read per request and at each admission of a concurrent save, so turning it off admits
     no new overlap while the saves already running finish.
     """
-    return _import_feature_enabled(Feature.IMPORT_CONCURRENT_SAVES)
+    return _serving_feature_enabled(Feature.IMPORT_CONCURRENT_SAVES)
 
 
 def import_skip_known_enabled() -> bool:
@@ -975,7 +1012,7 @@ def import_skip_known_enabled() -> bool:
     Whether a re-run of an interrupted local import probes its remembered sessions and has
     the host skip the ones the store still has. Read before any probe, so off costs no reads.
     """
-    return _import_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+    return _serving_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:
