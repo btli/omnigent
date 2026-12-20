@@ -21,3 +21,4 @@
 10032             # bot replacement for closed #10024 (desktop downloads keep request headers)
 branch:fix/agy-bootstrap-launch-workspace  # Seed private workspace trust on fresh runner launches
 branch:fix/antigravity-color-chat-pill     # Use the color Antigravity glyph in chat
+branch:fix/upstream-18690-max-ancestors  # upstream #18690 left max_ancestors undefined in permissions._check_session_access (NameError on non-admin access); drop once upstream fixes it (rebase-1220)
