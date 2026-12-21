@@ -170,7 +170,9 @@ the header menu), and each place is a separate entry point.
   **New project…**
   opens the Projects header's dialog while the sidebar lists projects
   (`web/src/shell/projectCommands/ProjectActionHost.test.tsx`,
-  `web/src/shell/NewProjectButton.test.tsx`).
+  `web/src/shell/NewProjectButton.test.tsx`). A Factory project can also start
+  from a starter card on the new-session home; see
+  [project mode](composer.md#how-to-get-to-it-user-pov).
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
   place of session Kanban.
@@ -510,8 +512,10 @@ the header menu), and each place is a separate entry point.
   On a sandbox, only the repository is offered and it is saved, not cloned, until a
   session starts. Older servers keep the folder-only dialog. With the `factory`
   feature on, the dialog also offers Factory, on by default, and turns it on after
-  creating the project. If setup cannot be confirmed, it keeps the created project
-  for retry, including when the open dialog is reopened from ⌘K. Turning the switch
+  creating the project. A Factory sandbox with a repository catalog offers only that
+  catalog and **Provider default**, without a branch; switching from a free-form
+  repository requires a supported pick or another host. If setup cannot be confirmed,
+  it keeps the created project for retry, including when the open dialog is reopened from ⌘K. Turning the switch
   off creates the project without a Factory request
   (`web/src/shell/NewProjectButton.test.tsx`). Both the sidebar and canvas dialogs
   open a new Factory project's full-page Lead chat. The sidebar only expands
