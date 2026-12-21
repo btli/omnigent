@@ -28,6 +28,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
     is_cockroachdb,
 )
+from tests._helpers.migrations import migration_connection
 
 
 @pytest.mark.parametrize(
@@ -108,17 +109,14 @@ def test_cockroachdb_search_indexes_exist(db_uri: str) -> None:
 
 def test_cockroachdb_upgrades_from_supported_baseline(db_uri: str) -> None:
     engine = _crdb_engine(db_uri)
-    version = _crdb_server_version(engine)
     head = _get_head_db_revision(db_uri)
     if head == CRDB_BASELINE_REVISION:
         pytest.skip("requires a migration after the CRDB baseline")
 
     config = _build_alembic_config(db_uri)
-    with engine.connect() as connection:
-        _prepare_crdb_schema_transaction(connection, version)
+    with migration_connection(engine) as connection:
         config.attributes["connection"] = connection
         command.downgrade(config, CRDB_BASELINE_REVISION)
-        connection.commit()
 
     assert CRDB_BASELINE_REVISION in _get_current_db_revisions(engine)
 
@@ -126,11 +124,9 @@ def test_cockroachdb_upgrades_from_supported_baseline(db_uri: str) -> None:
 
     assert _get_current_db_revision(engine) == head
 
-    with engine.connect() as connection:
-        _prepare_crdb_schema_transaction(connection, version)
+    with migration_connection(engine) as connection:
         config.attributes["connection"] = connection
         command.downgrade(config, "086cb9e32408")
-        connection.commit()
     current = _get_current_db_revision(engine)
     assert isinstance(current, tuple) and "086cb9e32408" in current
     _initialize_or_verify_schema(engine, db_uri)
@@ -233,11 +229,9 @@ def test_project_preferences_copy_retries_serialization_failures(
     accounts = SqlAlchemyAccountStore(db_uri)
     accounts.create_user_with_password("ordering-user", "existing-password-hash")
     config = _build_alembic_config(db_uri)
-    with engine.connect() as connection:
-        _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
+    with migration_connection(engine) as connection:
         config.attributes["connection"] = connection
         command.downgrade(config, "ii1a2b3c4d5e")
-        connection.commit()
 
     payload = b"legacy project order bytes"
     with engine.begin() as connection:

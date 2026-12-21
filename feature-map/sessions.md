@@ -518,11 +518,20 @@ the header menu), and each place is a separate entry point.
   other projects (`web/src/shell/Sidebar.newProject.test.tsx`). Turning on Factory
   in settings opens the chat only if the project still needs setup and there are
   no unsaved edits. The empty Lead chat offers **Explain how Factories work**
-  and, with beta on, **Help me set up my team**.
+  and, with beta on, **Help me set up my team**. It and the board's **Set up my
+  project** send the `setup-project` skill, with any queued brief, every line of
+  it, as its arguments. A terminal Lead gets it in its own syntax:
+  `$setup-project` in Codex, `/skill:setup-project` in Pi, `/setup-project`
+  elsewhere. Pi Leads can't start yet: Factory roles keep approvals, and Pi has
+  no approval prompts.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
   Double-clicking the folder's name renames it inline instead, like a session
   row; a rejected name shows a toast and keeps the old name.
+  On desktop, owners can also click a Factory board's title to rename it inline.
+  Other projects rename from the project menu or sidebar.
+  Enter or blur saves, Escape cancels, and editing stays disabled until the rename
+  finishes. A saved rename follows the new project URL without waiting for the list refresh.
   Agents rename projects and set their emoji with `sys_project_update`, and
   rename, pin or archive
   sessions with `sys_session_update` (see
@@ -548,6 +557,7 @@ the header menu), and each place is a separate entry point.
   row that adds five more and carries the hidden pins' state; the page holding
   the open space always shows, and each expand starts at five again. The page
   size is fixed; the project folder setting does not change it.
+  **Edit sidebar…** can hide Spaces and its pins; Spaces then stays reachable from **More**.
 - `bulk-actions`: select several rows, then mark as read or unread, archive,
   unarchive, or delete them.
 - `fork`: fork the whole session or from a message; the fork keeps images and
