@@ -169,8 +169,12 @@ async function renderSurfaceBlock() {
 }
 
 const markdownOf = (element: HTMLElement) => element.closest<HTMLElement>(".message-markdown")!;
-/** A Text's own box, the parent of its markdown. */
-const textBoxOf = (text: string) => markdownOf(screen.getByText(text)).parentElement!;
+/** A Text's own box, the parent of its markdown (past the `contents` Copy-path menu wrapper). */
+const textBoxOf = (text: string) => {
+  let box = markdownOf(screen.getByText(text)).parentElement!;
+  while (box.classList.contains("contents")) box = box.parentElement!;
+  return box;
+};
 const weightedRootOf = (label: string) =>
   screen.getByRole("textbox", { name: label }).closest<HTMLElement>("[data-a2ui-weight]")!;
 const formRows = () => screen.getAllByRole("button", { name: /^Open form:/ });
