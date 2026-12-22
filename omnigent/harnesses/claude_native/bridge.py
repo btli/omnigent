@@ -740,6 +740,8 @@ def validate_claude_hook_interpreter_compatibility(
 class ClaudePromptTimeout(RuntimeError):
     """Claude Code's input box did not render before delivery timed out."""
 
+    code = "claude_terminal_not_ready"
+
 
 class ClaudeTerminalExited(ClaudePromptTimeout):
     """
@@ -750,6 +752,8 @@ class ClaudeTerminalExited(ClaudePromptTimeout):
     clean quit (``exit_status`` ``"0"`` — the person closed Claude Code)
     from a crash.
     """
+
+    code = "claude_terminal_exited"
 
     def __init__(self, message: str, *, exit_status: str | None = None) -> None:
         super().__init__(message)
@@ -770,6 +774,8 @@ class ClaudeTerminalDialog(RuntimeError):
         again once :func:`terminal_dialog_pending` reports it closed.
     """
 
+    code = "claude_terminal_dialog_open"
+
     def __init__(self, message: str, *, awaits_answer: bool = False) -> None:
         super().__init__(message)
         self.awaits_answer = awaits_answer
@@ -786,6 +792,8 @@ class ClaudeInputBoxOccupied(ClaudeTerminalDialog):
     :param message: Human-readable failure text.
     :param surface: What kept the box, e.g. ``"shell mode"``.
     """
+
+    code = "claude_input_box_occupied"
 
     def __init__(self, message: str, *, surface: str) -> None:
         super().__init__(message)
@@ -829,6 +837,8 @@ class ClaudeUserPromptPending(RuntimeError):
         the pane, so the same delivery can run again once the prompt is answered.
     """
 
+    code = "claude_prompt_pending"
+
     def __init__(self, message: str, *, nothing_typed: bool = False) -> None:
         super().__init__(message)
         self.nothing_typed = nothing_typed
@@ -837,9 +847,13 @@ class ClaudeUserPromptPending(RuntimeError):
 class ClaudeMessageNotAccepted(RuntimeError):
     """The submitted draft remained in Claude's input box until the deadline."""
 
+    code = "claude_message_not_accepted"
+
 
 class ClaudeComposerNotCleared(ClaudeMessageNotAccepted):
     """A draft left in Claude's input box could not be cleared, so nothing was sent."""
+
+    code = "claude_composer_not_cleared"
 
 
 class ClaudeSubmitBlockedUnconfirmed(RuntimeError):
@@ -864,6 +878,8 @@ def _check_injection_cancelled() -> None:
 
 class TmuxSessionNotAdvertised(RuntimeError):
     """The bridge's tmux target was not advertised before the deadline."""
+
+    code = "claude_terminal_not_advertised"
 
 
 def _absolute_syntactic_path(path: Path) -> Path:
@@ -2151,6 +2167,30 @@ def claude_global_config_path(
     return _claude_joined_path(base, config_dir or home_value, f".claude{suffix}.json")
 
 
+def _claude_trusted_directories(workspace: Path, added_dirs: Sequence[Path]) -> list[Path]:
+    """
+    Return the directories whose trust entries a Claude launch needs.
+
+    Claude Code treats a trusted directory's subdirectories as trusted, so an
+    added directory under the bridge root (a session's skill overlay) is
+    trusted through the root: one entry serves every session, instead of a
+    new entry per session that a concurrent rewrite of the config can drop.
+
+    :param workspace: The workspace Claude launches in, e.g.
+        ``Path("/home/user/repo")``.
+    :param added_dirs: Directories passed to ``--add-dir``, e.g.
+        ``(Path("/tmp/omnigent-501/claude-native/abc/agent-skills"),)``.
+    :returns: The workspace, then each added directory or the bridge root
+        in its place, without duplicates.
+    """
+    bridge_root = _BRIDGE_ROOT.resolve()
+    directories = [workspace]
+    for directory in added_dirs:
+        under_root = directory.resolve().is_relative_to(bridge_root)
+        directories.append(bridge_root if under_root else directory)
+    return list(dict.fromkeys(directories))
+
+
 def ensure_claude_workspace_trusted(
     workspace: Path,
     env: Mapping[str, str] | None = None,
@@ -2186,13 +2226,9 @@ def ensure_claude_workspace_trusted(
     prompts — those still route to the web UI via the ``PermissionRequest``
     hook; only the unhookable startup gates are pre-accepted.
 
-    Concurrency: this is a read-modify-write of a file Claude itself also
-    rewrites. It runs once, before the terminal is launched (so Claude is
-    not yet writing for this session), and uses an atomic replace. Two
-    runners starting on the same host within the same instant could still
-    race on last-writer-wins; the only consequence is that one session may
-    re-show the trust prompt, which a relaunch clears. Matching this to
-    Claude's own lock-free writes keeps the helper simple.
+    Runners sharing a config serialize updates across sessions. Claude Code
+    writes independently, so :func:`_claude_trusted_directories` uses one
+    bridge root entry to avoid rewriting the config for each skill overlay.
 
     :param workspace: The runner workspace Claude will launch in, e.g.
         ``Path("/home/user/repo-worktrees/feature-x")``. Resolved to an
@@ -2221,6 +2257,22 @@ def ensure_claude_workspace_trusted(
             raise ValueError(
                 f"{config_path} is a broken or looping symlink; refusing to overwrite."
             ) from exc
+    directories = _claude_trusted_directories(workspace, added_dirs)
+    # A fully configured, read-only profile must still be usable.
+    if _claude_trust_update(config_path, directories) is None:
+        return
+
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    # Claude reserves <config>.lock for a directory. Re-read under our own
+    # lock so a concurrent launch cannot overwrite another session's trust.
+    with FileLock(f"{config_path}.omnigent.lock", mode=0o600, timeout=5):
+        updated = _claude_trust_update(config_path, directories)
+        if updated is not None:
+            _atomic_write_user_json(config_path, updated)
+
+
+def _claude_trust_update(config_path: Path, directories: Sequence[Path]) -> _JsonObject | None:
+    """Return the updated config, or None when all startup gates are satisfied."""
     if config_path.exists():
         if not config_path.is_file():
             raise ValueError(f"{config_path} is not a regular file; refusing to overwrite.")
@@ -2253,7 +2305,7 @@ def ensure_claude_workspace_trusted(
     projects = data.setdefault("projects", {})
     if not isinstance(projects, dict):
         raise ValueError(f"{config_path} 'projects' is not a JSON object; refusing to overwrite.")
-    for directory in (workspace, *added_dirs):
+    for directory in directories:
         # Forward slashes on Windows match the key format Claude Code writes.
         project_key = directory.resolve().as_posix()
         project = projects.setdefault(project_key, {})
@@ -2266,10 +2318,7 @@ def ensure_claude_workspace_trusted(
             project["hasTrustDialogAccepted"] = True
             changed = True
 
-    if not changed:
-        return
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    _atomic_write_user_json(config_path, data)
+    return data if changed else None
 
 
 def _atomic_write_user_json(path: Path, payload: _JsonObject) -> None:
@@ -3129,7 +3178,7 @@ def build_hook_settings(
     allow_rules = [attachment_read_rule] if attachment_read_rule is not None else []
     # Self-compaction is deferred until the turn ends; Omnigent policies still apply.
     allow_rules.append("mcp__omnigent__sys_session_compact")
-    # Omnigent reviews the full change and requires human approval server-side.
+    # Omnigent validates the change and decides whether human review is required.
     # Don't let a second native prompt or classifier prevent that review.
     allow_rules.extend(
         (

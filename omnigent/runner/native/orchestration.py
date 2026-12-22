@@ -7639,6 +7639,7 @@ async def _auto_create_antigravity_terminal(
         agy_home_dir,
         clear_bridge_state,
         ensure_agy_feedback_survey_disabled,
+        mint_agy_launch_id,
         prepare_bridge_dir,
         seed_isolated_agy_home,
         write_agent_instructions,
@@ -7716,6 +7717,8 @@ async def _auto_create_antigravity_terminal(
     # Clear stale turn/conversation state so the reader binds this run's real agy
     # conversation id (the cold-start mints it below) instead of a prior run's.
     clear_bridge_state(bridge_dir)
+    # Before the terminal starts: its watcher may see agy's trust menu during cold start.
+    mint_agy_launch_id(bridge_dir)
 
     # agy's first-run onboarding wizard would hang a host-spawned terminal (no TTY
     # to answer it, blank web UI). Its completion marker is pre-accepted below by
@@ -10324,6 +10327,7 @@ async def _auto_create_claude_terminal(
         prepare_bridge_dir,
         validate_claude_hook_interpreter_compatibility,
     )
+    from omnigent.harnesses.claude_native.caller_settings import _run_claude_settings_step
     from omnigent.harnesses.claude_native.forwarder import reset_transcript_forward_state
     from omnigent.inner.bundle_skills import claude_agents_skill_overlay
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
@@ -11382,7 +11386,14 @@ async def _auto_create_claude_terminal(
             claude_args=wrapped_command[1] if wrapped_command is not None else env_spec.args,
             launch_env_resolved=launch_env_resolved,
         )
-        ensure_claude_workspace_trusted(launch_cwd, env=launch_env, added_dirs=trusted_added_dirs)
+        await _run_claude_settings_step(
+            functools.partial(
+                ensure_claude_workspace_trusted,
+                launch_cwd,
+                env=launch_env,
+                added_dirs=trusted_added_dirs,
+            )
+        )
     except BaseException as seed_error:
         release_offer()
         # No forwarder owns the routers yet, so release the ones this launch started.
