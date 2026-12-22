@@ -19,5 +19,4 @@
 #
 9473              # bot replacement for closed #9423 (Workspace rail viewer insets)
 10032             # bot replacement for closed #10024 (desktop downloads keep request headers)
-branch:fix/agy-bootstrap-launch-workspace  # Seed private workspace trust on fresh runner launches
 branch:fix/antigravity-color-chat-pill     # Use the color Antigravity glyph in chat
