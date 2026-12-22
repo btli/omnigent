@@ -71,6 +71,7 @@ from omnigent.harnesses.antigravity_native.bridge import (
 )
 from omnigent.harnesses.antigravity_native.rpc import AntigravityRpcError
 from omnigent.harnesses.antigravity_native.steps import PendingInteraction
+from tests._helpers.polling import poll_until_async
 
 if TYPE_CHECKING:
     from omnigent.harnesses.antigravity_native.interactions import OnCard
@@ -1405,9 +1406,10 @@ async def test_status_failed_on_error_planner_close(
     error_planner["plannerResponse"] = {}
     script = _StepScript([[user], [user, error_planner], [user, error_planner]])
     sink = _PostSink()
+    bridge_dir = _bridge_dir(tmp_path)
 
     await _run(
-        bridge_dir=_bridge_dir(tmp_path),
+        bridge_dir=bridge_dir,
         sink=sink,
         steps=script,
         monkeypatch=monkeypatch,
@@ -1418,6 +1420,8 @@ async def test_status_failed_on_error_planner_close(
     assert sink.statuses() == ["running", "failed"]
     # The user message + a visible error item are committed (no silent empty reply).
     assert sink.message_roles() == ["user", "assistant"]
+    # The executor's fallback must not read the failed turn as a clean completion.
+    assert bridge.read_completed_agy_turn(bridge_dir) is None
 
 
 # ---------------------------------------------------------------------------
@@ -3308,7 +3312,9 @@ async def test_clean_turn_close_records_reader_completion(
 ) -> None:
     """A clean reader close records its cascade and input time for the executor."""
     bridge_dir = _bridge_dir(tmp_path)
-    user_input_at = "2026-06-01T12:00:01Z"
+    summary_user_input_at = "2026-06-01T12:00:01Z"
+    user_input_step = _load("user_input")
+    user_input_at = user_input_step["metadata"]["createdAt"]
     monkeypatch.setattr(
         reader,
         "get_all_cascade_trajectories",
@@ -3316,7 +3322,7 @@ async def test_clean_turn_close_records_reader_completion(
             "trajectorySummaries": {
                 _CASCADE_ID: {
                     "status": "CASCADE_RUN_STATUS_IDLE",
-                    "lastUserInputTime": user_input_at,
+                    "lastUserInputTime": summary_user_input_at,
                     "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
                 }
             }
@@ -3328,7 +3334,7 @@ async def test_clean_turn_close_records_reader_completion(
         sink=_PostSink(),
         stream=_FrameScript(
             [
-                _frame([_load("user_input")]),
+                _frame([user_input_step]),
                 _frame([_load("stream_planner_text_done")]),
             ]
         ),
@@ -3341,6 +3347,7 @@ async def test_clean_turn_close_records_reader_completion(
 
 
 @pytest.mark.asyncio
+<<<<<<<
 @pytest.mark.parametrize("marker", [True, False])
 @pytest.mark.parametrize(
     ("short_error", "full_error", "cancelled"),
@@ -3401,11 +3408,13 @@ async def test_planner_error_is_suppressed_only_for_its_confirmed_interrupt(
     }
     if full_error is not None:
         error_step["error"]["fullError"] = full_error
+    user_input = _load("user_input")
+    user_input["metadata"]["createdAt"] = input_at
     sink = _PostSink()
     await _run_stream(
         bridge_dir=bridge_dir,
         sink=sink,
-        stream=_FrameScript([_frame([_load("user_input")]), _frame([error_step])]),
+        stream=_FrameScript([_frame([user_input]), _frame([error_step])]),
         poll_steps=_StepScript([[]]),
         monkeypatch=monkeypatch,
         iterations=1,
@@ -3535,12 +3544,14 @@ async def test_idle_after_cancelled_tool_or_confirmed_stop_without_planner(
             }
         },
     )
+    user_input = _load("user_input")
+    user_input["metadata"]["createdAt"] = input_at
     sink = _PostSink()
     opened = asyncio.Event()
     ended = asyncio.Event()
 
     async def stream(_port: int, _cascade: str) -> AsyncIterator[dict[str, object]]:
-        yield _frame([_load("user_input")])
+        yield _frame([user_input])
         if cancelled_tool:
             step = _running_run_command()
             step["status"] = "CORTEX_STEP_STATUS_CANCELED"
@@ -3569,6 +3580,81 @@ async def test_idle_after_cancelled_tool_or_confirmed_stop_without_planner(
     assert not any("status ERROR" in str(data) for _, data in sink.posts)
     if cancelled_tool:
         assert any("Cancelled" in str(data) for _, data in sink.posts)
+=======
+async def test_idle_backstop_records_only_the_turn_it_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """
+    The idle backstop records the turn it closed, not one opened during its idle POST.
+
+    The reader body keeps mirroring while the backstop posts idle. A newer input it
+    processes then must keep its own tracking and not be recorded as finished, or
+    the web turn waiting on it could end while agy is still running it.
+    """
+    bridge_dir = _bridge_dir(tmp_path)
+    older_input = copy.deepcopy(_load("user_input"))
+    older_input["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 1
+    older_input["metadata"]["createdAt"] = "2026-06-01T12:00:01Z"
+    newer_input = copy.deepcopy(_load("user_input"))
+    newer_input["metadata"]["sourceTrajectoryStepInfo"]["stepIndex"] = 5
+    newer_input["metadata"]["createdAt"] = "2026-06-01T12:00:05Z"
+    turn_open = asyncio.Event()
+    idle_posting = asyncio.Event()
+    newer_processed = asyncio.Event()
+    backstop_done = asyncio.Event()
+    tracked: dict[str, object] = {}
+
+    async def _post(_client: object, _session_id: str, event: object) -> None:
+        if event == reader._status_event(reader._STATUS_IDLE):
+            idle_posting.set()
+            await newer_processed.wait()
+
+    async def _noop_pending(_cid: str, _port: int, _pending: PendingInteraction) -> None:
+        return None
+
+    async def _body(*, state: Any, client: Any, session_id: str, **_kw: object) -> None:
+        for step, opened in ((older_input, turn_open), (newer_input, newer_processed)):
+            if step is newer_input:
+                await idle_posting.wait()
+            await reader._process_committed_step(
+                step,
+                client=client,
+                session_id=session_id,
+                cascade_id=_CASCADE_ID,
+                state=state,
+                on_pending_interaction=cast(Any, _noop_pending),
+            )
+            opened.set()
+        await backstop_done.wait()
+        tracked["turn_active"] = state.turn_active
+        tracked["input_at"] = state.active_turn_input_at
+
+    async def _watch(*, on_quiescent: Any, **_kw: object) -> None:
+        await turn_open.wait()
+        await on_quiescent()
+        backstop_done.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(reader, "_post_event", _post)
+    monkeypatch.setattr(reader, "_stream_loop", _body)
+    monkeypatch.setattr(reader, "_watch_for_rotation", _watch)
+
+    await asyncio.wait_for(
+        reader.supervise_reader(
+            bridge_dir,
+            _SESSION_ID,
+            client=cast(httpx.AsyncClient, object()),
+            on_pending_interaction=cast(Any, _noop_pending),
+            poll_interval_s=0.0,
+        ),
+        timeout=10,
+    )
+
+    assert bridge.read_completed_agy_turn(bridge_dir) == (_CASCADE_ID, "2026-06-01T12:00:01Z")
+    assert tracked == {"turn_active": True, "input_at": "2026-06-01T12:00:05Z"}
+>>>>>>>
 
 
 def test_turn_close_false_for_streamed_planner_that_dispatched_a_tool() -> None:
@@ -4543,7 +4629,9 @@ async def test_supervise_reader_returns_new_cascade_on_rotation(
     monkeypatch.setattr(
         reader, "get_all_cascade_trajectories", lambda port: _rotation_body(new_cascade)
     )
-    monkeypatch.setattr(reader, "stream_agent_state_updates", _FrameScript([]))
+    monkeypatch.setattr(
+        reader, "stream_agent_state_updates", _RaisingStream(httpx.ConnectError("poll path"))
+    )
     monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([[]]))
     monkeypatch.setattr(reader, "post_session_event_with_retry", _PostSink())
 
@@ -4585,7 +4673,9 @@ async def test_supervise_reader_skips_failed_rotation_cascade(
     monkeypatch.setattr(
         reader, "get_all_cascade_trajectories", lambda port: _rotation_body(skipped)
     )
-    monkeypatch.setattr(reader, "stream_agent_state_updates", _FrameScript([]))
+    monkeypatch.setattr(
+        reader, "stream_agent_state_updates", _RaisingStream(httpx.ConnectError("poll path"))
+    )
     monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([[]]))
     monkeypatch.setattr(reader, "post_session_event_with_retry", _PostSink())
 
@@ -5105,6 +5195,267 @@ async def test_run_reader_with_bridge_keeps_old_binding_when_rotation_fails(
     assert supervise_calls[1] == (_SESSION_ID, frozenset({failed_cascade}))
     # No session took the cascade, so nothing is recorded for a later resume.
     assert recorded_external == []
+
+
+# ---------------------------------------------------------------------------
+# run_reader_with_bridge rebind loop — running-root divergence at discovery
+# ---------------------------------------------------------------------------
+
+
+_DIVERGENT_ROOT = "c2d9f0a1-3b4e-4f56-8a9b-0c1d2e3f4a5b"
+
+
+def _divergence_body(*, persisted_typed_into: bool) -> dict[str, Any]:
+    """A summaries body where a RUNNING root differs from bridge state's conversation.
+
+    Bridge state names ``_CASCADE_ID``; ``_DIVERGENT_ROOT`` is the TUI-minted root
+    agy currently reports RUNNING. ``persisted_typed_into`` decides whether the
+    persisted conversation had user input (a genuine ``/clear``) or was never used
+    (the cold-start phantom).
+    """
+    persisted = (
+        _summary(last_user_input_time="2026-06-23T17:34:54.152668Z")
+        if persisted_typed_into
+        else _summary()
+    )
+    return {
+        "trajectorySummaries": {
+            _CASCADE_ID: persisted,
+            _DIVERGENT_ROOT: {
+                **_summary(last_user_input_time="2026-06-23T18:00:00.000000Z"),
+                "status": "CASCADE_RUN_STATUS_RUNNING",
+            },
+        }
+    }
+
+
+def _patch_divergent_discovery(
+    monkeypatch: pytest.MonkeyPatch, *, persisted_typed_into: bool
+) -> None:
+    """Bind discovery to the running root while bridge state still names the old cascade."""
+    body = _divergence_body(persisted_typed_into=persisted_typed_into)
+    monkeypatch.setattr(reader, "get_all_cascade_trajectories", lambda port: body)
+    monkeypatch.setattr(
+        reader, "stream_agent_state_updates", _RaisingStream(httpx.ConnectError("poll path"))
+    )
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([[]]))
+    monkeypatch.setattr(reader, "post_session_event_with_retry", _PostSink())
+
+    async def _noop_sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(reader, "_sleep", _noop_sleep)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persisted_typed_into", [False, True])
+async def test_supervise_reader_reports_a_divergent_running_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+    persisted_typed_into: bool,
+) -> None:
+    """Discovery binding a root off bridge state must not start the body on it.
+
+    After a reader restart the TUI's running root can differ from the conversation
+    persisted in bridge state (its first typed turn, or a post-``/clear`` root).
+    Binding it directly would mirror its events into the stale session, so
+    ``supervise_reader`` must report it like a rotation instead — seeding the same
+    committed-turn distinction the caller's adoption/rotation path keys on — and
+    mirror nothing until the rebind.
+    """
+    _patch_divergent_discovery(monkeypatch, persisted_typed_into=persisted_typed_into)
+    sink = cast(_PostSink, reader.post_session_event_with_retry)
+    committed: list[int] = []
+
+    async def _noop_pending(_cid: str, _port: int, _pending: PendingInteraction) -> None:
+        return None
+
+    result = await reader.supervise_reader(
+        _bridge_dir(tmp_path),
+        _SESSION_ID,
+        client=cast(httpx.AsyncClient, object()),
+        on_pending_interaction=cast(Any, _noop_pending),
+        poll_interval_s=0.0,
+        detect_rotation_interval_s=0.0,
+        stop=_stop_after(2),
+        committed_steps_out=committed,
+    )
+
+    assert result == _DIVERGENT_ROOT
+    # The seed drives the caller's branch: 0 = never used → adopt in place,
+    # 1 = had user input → fork a replacement session.
+    assert committed == [1 if persisted_typed_into else 0]
+    # The body never ran: nothing mirrored into the stale binding.
+    assert sink.posts == []
+
+
+@pytest.mark.asyncio
+async def test_supervise_reader_binds_a_skipped_divergent_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """A divergent root a prior rotation failed on is bound without re-signalling."""
+    _patch_divergent_discovery(monkeypatch, persisted_typed_into=True)
+    sink = cast(_PostSink, reader.post_session_event_with_retry)
+    committed: list[int] = []
+
+    async def _noop_pending(_cid: str, _port: int, _pending: PendingInteraction) -> None:
+        return None
+
+    result = await reader.supervise_reader(
+        _bridge_dir(tmp_path),
+        _SESSION_ID,
+        client=cast(httpx.AsyncClient, object()),
+        on_pending_interaction=cast(Any, _noop_pending),
+        poll_interval_s=0.0,
+        stop=_stop_after(2),
+        skip_cascade_ids=frozenset({_DIVERGENT_ROOT}),
+        committed_steps_out=committed,
+    )
+
+    assert result is None
+    assert committed == [0]
+    assert sink.posts == []
+
+
+@pytest.mark.asyncio
+async def test_run_reader_with_bridge_adopts_a_divergent_running_root_in_place(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """A reader restart onto a TUI-minted root off a never-used binding adopts it.
+
+    Bridge state names the cold-start phantom (never typed into); the TUI minted
+    its own running root and the reader restart landed before the live adoption.
+    Discovery binds the new root, so the loop must adopt it in the SAME session —
+    bridge state and the session's external id move to it, and its events mirror
+    into that session — before anything binds it for mirroring.
+    """
+    _patch_divergent_discovery(monkeypatch, persisted_typed_into=False)
+    planner = _load("planner_response_text")
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([[planner]]))
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    recorded_external: list[tuple[str, str]] = []
+
+    async def _fake_record_external(client: object, session_id: str, cascade_id: str) -> None:
+        recorded_external.append((session_id, cascade_id))
+
+    monkeypatch.setattr(reader, "_record_external_session_id", _fake_record_external)
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.interactions.bridge_interaction",
+        lambda *a, **k: None,
+    )
+
+    bridge_dir = _bridge_dir(tmp_path)
+    reader_task = asyncio.create_task(
+        reader.run_reader_with_bridge(
+            base_url="http://test",
+            headers={},
+            auth=None,
+            session_id=_SESSION_ID,
+            bridge_dir=bridge_dir,
+        )
+    )
+    try:
+        await poll_until_async(lambda: bool(sink.urls), timeout_s=5)
+    finally:
+        reader_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reader_task
+
+    # Bridge state and the session's external id both moved to the adopted root.
+    state = reader.read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.session_id == _SESSION_ID
+    assert state.conversation_id == _DIVERGENT_ROOT
+    assert recorded_external == [(_SESSION_ID, _DIVERGENT_ROOT)]
+    # The new root's events mirrored into the SAME (correct) session.
+    assert sink.urls
+    assert {url.rsplit("/events", 1)[0] for url in sink.urls} == {f"/v1/sessions/{_SESSION_ID}"}
+
+
+@pytest.mark.asyncio
+async def test_run_reader_with_bridge_rotates_onto_a_divergent_running_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patched_discovery: None,
+) -> None:
+    """A reader restart onto a post-``/clear`` root forks the replacement session.
+
+    Bridge state names a conversation the user typed into; the TUI's running root is
+    the post-``/clear`` cascade. Discovery binds the new root, so the loop must run
+    the same rotation a live ``/clear`` runs: a replacement session takes ownership,
+    the external id is recorded on IT, bridge state rebinds, and the new root's
+    events mirror into the new session — never into the pre-clear one.
+    """
+    _patch_divergent_discovery(monkeypatch, persisted_typed_into=True)
+    planner = _load("planner_response_text")
+    monkeypatch.setattr(reader, "get_trajectory_steps", _StepScript([[planner]]))
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    new_session = "conv_cleared"
+    rotate_calls: list[tuple[str, str]] = []
+
+    async def _fake_rotate(
+        *,
+        client: object,
+        old_session_id: str,
+        new_cascade_id: str,
+        bridge_dir: Path,
+    ) -> str | None:
+        rotate_calls.append((old_session_id, new_cascade_id))
+        # The real rotation rewrites bridge state onto the replacement session.
+        reader.write_bridge_state(
+            bridge_dir,
+            reader.AntigravityNativeBridgeState(
+                session_id=new_session, conversation_id=new_cascade_id
+            ),
+        )
+        return new_session
+
+    monkeypatch.setattr(reader, "_rotate_session_for_cascade", _fake_rotate)
+    recorded_external: list[tuple[str, str]] = []
+
+    async def _fake_record_external(client: object, session_id: str, cascade_id: str) -> None:
+        recorded_external.append((session_id, cascade_id))
+
+    monkeypatch.setattr(reader, "_record_external_session_id", _fake_record_external)
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.interactions.bridge_interaction",
+        lambda *a, **k: None,
+    )
+
+    bridge_dir = _bridge_dir(tmp_path)
+    reader_task = asyncio.create_task(
+        reader.run_reader_with_bridge(
+            base_url="http://test",
+            headers={},
+            auth=None,
+            session_id=_SESSION_ID,
+            bridge_dir=bridge_dir,
+        )
+    )
+    try:
+        await poll_until_async(lambda: bool(sink.urls), timeout_s=5)
+    finally:
+        reader_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reader_task
+
+    assert rotate_calls == [(_SESSION_ID, _DIVERGENT_ROOT)]
+    state = reader.read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.session_id == new_session
+    assert state.conversation_id == _DIVERGENT_ROOT
+    # The post-/clear cascade is recorded on the REPLACEMENT session for --resume.
+    assert recorded_external == [(new_session, _DIVERGENT_ROOT)]
+    # Its events mirrored into the new session, never the pre-clear one.
+    assert sink.urls
+    assert {url.rsplit("/events", 1)[0] for url in sink.urls} == {f"/v1/sessions/{new_session}"}
 
 
 class _BlockingStream:
@@ -6042,6 +6393,97 @@ async def test_subagent_idle_check_failure_keeps_mirroring(
     assert await reader._subagent_cascade_is_idle(4242, "child-aaa") is False
 
 
+<<<<<<<
+@pytest.mark.asyncio
+async def test_declined_permission_continues_to_mirrored_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A declined native permission reaches agy without cancelling the turn."""
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.antigravity_native.interactions import bridge_interaction
+    from omnigent.server.schemas import ElicitationResult
+    from tests.runner.conftest import _build_app_for_spec, _runner_client
+    from tests.runner.native_helpers import _harness_spec
+
+    monkeypatch.setattr(
+        "omnigent.runner.app._launch_native_terminal", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(reader, "_post_external_elicitation_resolved", AsyncMock())
+    monkeypatch.setattr(reader, "get_trajectory_steps", lambda *_: [])
+    sink = _PostSink()
+    monkeypatch.setattr(reader, "post_session_event_with_retry", sink)
+    app, manager = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    waiting = _load("run_command_waiting")
+    delivered: list[dict[str, object]] = []
+
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": _SESSION_ID, "agent_id": "agent"}
+        )
+        assert created.status_code == 201, created.text
+
+        async def request_elicitation(eid: str, _params: object) -> ElicitationResult:
+            response = await client.post(
+                f"/v1/sessions/{_SESSION_ID}/events",
+                json={"type": "approval", "data": {"elicitation_id": eid, "action": "decline"}},
+            )
+            assert response.status_code in (200, 204), response.text
+            return ElicitationResult(action="decline")
+
+        async def get_steps() -> list[dict[str, object]]:
+            return [] if delivered else [waiting]
+
+        async def deliver(_port: int, _cascade: str, **kwargs: Any) -> None:
+            # A real interrupt prevents agy from processing the verdict and replying.
+            assert not any(
+                event["type"] == "interrupt" for event in manager._client.patched_events
+            )
+            delivered.append(kwargs["payload"])
+
+        async def on_pending(cascade: str, port: int, pending: PendingInteraction) -> None:
+            await bridge_interaction(
+                cascade,
+                pending,
+                port=port,
+                get_steps=get_steps,
+                request_elicitation=request_elicitation,
+                deliver=deliver,
+            )
+
+        state = reader._ReaderState(seen=set(), interacted=set(), port=_PORT)
+        for step in (_load("user_input"), waiting):
+            await reader._process_committed_step(
+                step,
+                client=client,
+                session_id=_SESSION_ID,
+                cascade_id=_CASCADE_ID,
+                state=state,
+                on_pending_interaction=on_pending,
+            )
+        task = state.interaction_task
+        assert task is not None
+        await asyncio.wait_for(task, timeout=5)
+        assert delivered == [{"permission": {"allow": False}}]
+        for step in (_load("run_command_done"), _done_planner("DECLINED_DONE", step_index=8)):
+            await reader._process_committed_step(
+                step,
+                client=client,
+                session_id=_SESSION_ID,
+                cascade_id=_CASCADE_ID,
+                state=state,
+                on_pending_interaction=on_pending,
+            )
+        assert sink.statuses() == ["running", "idle"]
+        assert any("DECLINED_DONE" in str(data) for _, data in sink.posts)
+        assert not any(
+            "turn_outcome" in data
+            for kind, data in sink.posts
+            if kind == "external_session_status"
+        )
+        for rescan in state.interaction_rescans:
+            rescan.cancel()
+=======
 class _ChildInteractions:
     """A sub-agent interaction factory whose handlers wait on their card like a bridge."""
 
@@ -6971,3 +7413,4 @@ async def test_a_child_stays_open_while_its_grandchild_still_waits(
         if kind == "external_session_status" and data.get("status") == "idle"
     ]
     assert idles == ["/v1/sessions/conv_grandchild/events", "/v1/sessions/conv_child_a/events"]
+>>>>>>>
