@@ -251,6 +251,7 @@ import {
 import {
   initialPrefillState,
   prefillDone,
+  projectMcpRegistryServices,
   projectPrefillStep,
   projectRepository,
   withProjectLaunchDefaults,
@@ -260,6 +261,7 @@ import {
 import { getCliServerUrl, getOmnigentHostConfig, getOmnigentServerIdentity } from "@/lib/host";
 import { quoteShellArgument } from "@/lib/shell";
 import { readLastAgentId, writeLastAgentId } from "@/lib/agentPreferences";
+import { readLastMcpServices } from "@/lib/mcpPreferences";
 import {
   onProjectLaunchDefaultsCleared,
   readProjectLaunchDefaults,
@@ -328,6 +330,7 @@ import {
   type SmartRoutingUnavailableCause,
 } from "@/lib/smartRoutingAvailability";
 import {
+  isAcpHarnessAgent,
   isBuiltInGenie,
   isHeadlessCliHarness,
   partitionAgentsByKind,
@@ -338,6 +341,7 @@ import { cn } from "@/lib/utils";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { isCurrentServerLocal } from "@/lib/serverOrigin";
 import {
+  hostCatalogModelHarness,
   isNativeCodingAgent,
   nativeAgentHasCapability,
   nativeAgentHasModelSettings,
@@ -1307,7 +1311,9 @@ function agentHasAdvancedSettings(
     !nativeAgentHasCapability(agent, "approvalMode") &&
     !nativeAgentHasCapability(agent, "cursorMode") &&
     !nativeAgentHasCapability(agent, "skipPermissions") &&
-    !nativeAgentHasCapability(agent, "devinPermission")
+    !nativeAgentHasCapability(agent, "devinPermission") &&
+    // A builtin ACP CLI row (Grok Build) is the vendor CLI, not a swappable SDK brain.
+    !(isAcpHarnessAgent(agent) && !agent.mine)
   );
 }
 
@@ -2724,6 +2730,7 @@ function NewChatLandingContent({
           effort: c.effort,
           sandboxProvider: c.sandbox_provider,
           repository: projectRepository(c.repository),
+          mcpRegistryServices: projectMcpRegistryServices(c.mcp_registry_services),
         }
       : {};
     return withProjectLaunchDefaults(stored, projectLaunch);
@@ -3135,11 +3142,21 @@ function NewChatLandingContent({
   const mcpRegistryEnabled = info !== "loading" && !!info.enabled_connections?.includes("mcp");
   const {
     selected: mcpRegistryServices,
-    toggle: toggleMcpRegistryService,
+    toggle: rememberMcpRegistryToggle,
+    seed: seedMcpRegistryServices,
     catalog: mcpRegistryCatalog,
     selectionError: mcpSelectionError,
     servicesForLaunch: mcpServicesForLaunch,
   } = useMcpRegistrySelection(restoredDraft?.mcpRegistryServices, mcpRegistryEnabled);
+  // Whether the MCP selection changed by hand during this visit, before its project seed.
+  const mcpPickedRef = useRef(false);
+  const toggleMcpRegistryService = useCallback(
+    (id: string, next: boolean) => {
+      mcpPickedRef.current = true;
+      rememberMcpRegistryToggle(id, next);
+    },
+    [rememberMcpRegistryToggle],
+  );
   const smartRoutingEnabled = info !== "loading" && info.smart_routing_enabled;
   // Which router can answer a pick. The external AI-Gateway router only covers
   // a family the host runs through the gateway; the built-in judge covers any
@@ -3767,6 +3784,45 @@ function NewChatLandingContent({
     setPrefill(initialPrefillState(projectParam));
   }, [projectParam, prefill.project, prefillConfigSig]);
 
+  // Seed the MCP picker from the project's default, or its last start, once each
+  // time a project's composer opens and again when its stored defaults change.
+  // The project of the draft this mount restored, read before this visit parks its own.
+  const restoredDraftProjectRef = useRef(landingDraft === null ? null : landingDraft.project);
+  const mcpSeedRef = useRef<
+    { project: string; signature: string | null; mounted: boolean } | undefined
+  >(undefined);
+  useEffect(() => {
+    let seeded = mcpSeedRef.current;
+    if (seeded === undefined || seeded.project !== projectParam) {
+      // Picks from here on belong to this project's visit.
+      if (seeded !== undefined) mcpPickedRef.current = false;
+      seeded = { project: projectParam, signature: null, mounted: seeded === undefined };
+      mcpSeedRef.current = seeded;
+    }
+    if (prefillConfigSig === null || seeded.signature === prefillConfigSig) return;
+    const firstSeed = seeded.signature === null;
+    seeded.signature = prefillConfigSig;
+    const services = prefillConfig?.mcpRegistryServices;
+    if (!firstSeed) {
+      // Like the reset above, a change to the stored defaults replaces a pick.
+      mcpPickedRef.current = false;
+      seedMcpRegistryServices(services ?? readLastMcpServices());
+      return;
+    }
+    // A pick made while this project's defaults loaded wins over them.
+    if (mcpPickedRef.current) return;
+    const draftProject = seeded.mounted ? restoredDraftProjectRef.current : null;
+    // A draft restored for this project keeps its own selection.
+    if (draftProject === projectParam) return;
+    if (services !== undefined) {
+      seedMcpRegistryServices(services);
+    } else if (!seeded.mounted || draftProject !== null) {
+      // An in-place switch, or a draft from another project, leaves another project's
+      // selection in the picker; without a default, fall back to the remembered one.
+      seedMcpRegistryServices(readLastMcpServices());
+    }
+  }, [projectParam, prefillConfigSig, prefillConfig, seedMcpRegistryServices]);
+
   // Record the config the machine settled from, once it's loaded and the
   // machine is done, so the reseed effect above can spot a later change to it
   // (the reseed on a project switch runs before the config has loaded, leaving
@@ -4098,7 +4154,12 @@ function NewChatLandingContent({
     workspaceTrustPreAnswered(selectedNativeCodingAgent.harness, workspaceTrustPreAnsweredHarnesses)
       ? workspaceTrustDisclosureCopy(selectedNativeCodingAgent.displayName)
       : null;
-<<<<<<<
+  // The harness this start runs: a brain-harness pick over the agent's own. Headless Genie
+  // offers create-time permission modes through the same picker and the same submit.
+  const effectiveHarness = pickedHarness ?? selectedAgent?.harness ?? null;
+  const isGenieAgent = effectiveHarness === "genie";
+  const permissionHarness = selectedNativeHarness ?? (isGenieAgent ? "genie" : null);
+  const approvalModeTable = isGenieAgent ? GENIE_PERMISSION_MODES : CODEX_NATIVE_APPROVAL_MODES;
   // The ACP harness the session will run (a per-session pick, else the agent's own) when it
   // takes a permission mode. ACP agents aren't native coding agents, so the native picker skips them.
   const acpHarnessCandidate = pickedHarness ?? selectedAgent?.harness ?? null;
@@ -4106,14 +4167,6 @@ function NewChatLandingContent({
     selectedNativeHarness === null && acpPermissionOptions(acpHarnessCandidate).length > 0
       ? acpHarnessCandidate
       : null;
-=======
-  // The harness this start runs: a brain-harness pick over the agent's own. Headless Genie
-  // offers create-time permission modes through the same picker and the same submit.
-  const effectiveHarness = pickedHarness ?? selectedAgent?.harness ?? null;
-  const isGenieAgent = effectiveHarness === "genie";
-  const permissionHarness = selectedNativeHarness ?? (isGenieAgent ? "genie" : null);
-  const approvalModeTable = isGenieAgent ? GENIE_PERMISSION_MODES : CODEX_NATIVE_APPROVAL_MODES;
->>>>>>>
   // Probe only the selected, available harness. Older hosts without readiness
   // metadata remain eligible, matching the picker's setup warnings. A CLI that
   // missed its version check still launches, so its catalog stays loadable.
@@ -4121,8 +4174,10 @@ function NewChatLandingContent({
     const unavailableReason = harnessUnavailableReasonOnHost(harness, selectedHost);
     return unavailableReason !== null && unavailableReason !== "cli-unresponsive";
   };
+  // Native agy and model-capable ACP rows (Grok Build) read the host's generic catalog.
+  const hostCatalogHarness = hostCatalogModelHarness(selectedAgent);
   const canLoadHostModels = (harness: string) =>
-    selectedNativeHarness === harness &&
+    (selectedNativeHarness ?? hostCatalogHarness) === harness &&
     hostSelected &&
     selectedHost?.status === "online" &&
     !hostModelsBlocked(harness);
@@ -4210,6 +4265,16 @@ function NewChatLandingContent({
   } = useHostModelOptions(selectedHostId, "devin-native", canLoadHostModels("devin-native"), {
     poll: selectedNativeHarness === "devin-native",
   });
+  const {
+    data: hostCatalogModelRows,
+    isLoading: hostCatalogModelsLoading,
+    error: hostCatalogModelsError,
+  } = useHostModelOptions(
+    selectedHostId,
+    hostCatalogHarness ?? "",
+    hostCatalogHarness !== null && canLoadHostModels(hostCatalogHarness),
+    { poll: hostCatalogHarness !== null },
+  );
   const previewHarness = selectedNativeHarness ?? pickedHarness ?? selectedAgent?.harness ?? null;
   const previewSandboxProvider =
     sandboxProvider ?? (info !== "loading" ? info.sandbox_provider : null);
@@ -4318,6 +4383,10 @@ function NewChatLandingContent({
     () => (sandboxSelected ? (sandboxCatalog ?? []) : (hostDevinModelOptions ?? [])),
     [hostDevinModelOptions, sandboxSelected, sandboxCatalog],
   );
+  const hostCatalogModelOptions = useMemo(
+    () => (sandboxSelected ? [] : (hostCatalogModelRows ?? [])),
+    [hostCatalogModelRows, sandboxSelected],
+  );
   const piModelOptions = useMemo(
     () =>
       sandboxSelected
@@ -4417,6 +4486,7 @@ function NewChatLandingContent({
   const isEntryConfigurable = (agent: AvailableAgent) =>
     (sandboxHasModelCatalog && agent.id === effectiveAgentId) ||
     nativeAgentHasModelSettings(agent) ||
+    hostCatalogModelHarness(agent) !== null ||
     agentHasAdvancedSettings(agent, brainHarnessLabelsAll);
   // Only an eligible harness can display active per-turn Smart Routing.
   const routingOn = smartRoutingEligible && costControlMode === "on";
@@ -4546,10 +4616,12 @@ function NewChatLandingContent({
                   : normalizeEffortLabel(pickedEffort),
               },
             ];
-      // A Default agent running Genie keeps the SDK row its approval-mode branch would drop.
-      const genieSdkRows = isGenieAgent
-        ? [{ label: "SDK", value: brainHarnessLabelsAll[effectiveHarness ?? ""] ?? "Genie" }]
-        : [];
+      // A Default agent running Genie keeps the SDK row its approval-mode branch would drop;
+      // a headless Genie row runs its own harness, so it shows none.
+      const genieSdkRows =
+        isGenieAgent && !isHeadlessCliHarness(selectedAgent)
+          ? [{ label: "SDK", value: brainHarnessLabelsAll[effectiveHarness ?? ""] ?? "Genie" }]
+          : [];
       return [
         ...genieSdkRows,
         ...modelRows,
@@ -4576,11 +4648,31 @@ function NewChatLandingContent({
         ...sourceRows(cursorModelOptions),
       ];
     }
+    // Native agy and model-capable ACP rows name the host catalog's model.
+    const hostCatalogSummaryRows =
+      hostCatalogHarness === null
+        ? []
+        : [
+            {
+              label: "Model",
+              value: visibleModelLabel(
+                hostCatalogModelOptions.find((m) => m.id === pickedModel)?.displayName ??
+                  defaultModelLabel(hostCatalogModelOptions),
+              ),
+            },
+          ];
     if (supportsAgySkipPermissions) {
       const skipValue =
         AGY_NATIVE_SKIP_MODES.find((m) => m.value === agySkipMode)?.label ?? agySkipMode;
-      return [{ label: "Permission mode", value: skipValue }, ...routingRow];
+      return [
+        ...hostCatalogSummaryRows,
+        { label: "Permission mode", value: skipValue },
+        ...routingRow,
+      ];
     }
+    if (hostCatalogSummaryRows.length > 0) return hostCatalogSummaryRows;
+    // A builtin ACP CLI row has no SDK to name.
+    if (isAcpHarnessAgent(selectedAgent) && !selectedAgent?.mine) return routingRow;
     if (supportsDevinPermission) {
       const devinValue =
         DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)?.label ??
@@ -4629,6 +4721,8 @@ function NewChatLandingContent({
     agySkipMode,
     pickedHarness,
     selectedNativeHarness,
+    hostCatalogHarness,
+    hostCatalogModelOptions,
   ]);
   const harnessTriggerDetails = configSummary.filter(
     (row) =>
@@ -4652,7 +4746,9 @@ function NewChatLandingContent({
             ? cursorModelOptions
             : selectedNativeHarness === "codex-native"
               ? codexModelOptions
-              : [];
+              : hostCatalogHarness !== null
+                ? hostCatalogModelOptions
+                : [];
   const pickerModelsLoading =
     sandboxCatalogPending ||
     (!sandboxSelected &&
@@ -4667,7 +4763,9 @@ function NewChatLandingContent({
               ? hostDevinModelsLoading
               : selectedNativeHarness === "cursor-native"
                 ? hostCursorModelsLoading
-                : false));
+                : hostCatalogHarness !== null
+                  ? hostCatalogModelsLoading
+                  : false));
   const pickerModelsError = sandboxSelected
     ? sandboxCatalogError || sandboxDefaultCatalogError
       ? new Error((sandboxCatalogError ?? sandboxDefaultCatalogError)!)
@@ -4680,10 +4778,13 @@ function NewChatLandingContent({
           ? hostDevinModelsError
           : selectedNativeHarness === "cursor-native"
             ? hostCursorModelsError
-            : null;
+            : hostCatalogHarness !== null
+              ? hostCatalogModelsError
+              : null;
+  const modelLookupHarness = selectedNativeHarness ?? hostCatalogHarness;
   const modelCatalogLookupEnabled = sandboxSelected
     ? sandboxPreviewEnabled && sandboxInferenceConfigured
-    : selectedNativeHarness !== null && canLoadHostModels(selectedNativeHarness);
+    : modelLookupHarness !== null && canLoadHostModels(modelLookupHarness);
   const modelCatalogAvailability: ModelCatalogAvailability | undefined =
     harnessTriggerDetails.some((row) => row.label === "Model") && !routingOn
       ? pickerModelOptions.length > 0
@@ -4828,7 +4929,9 @@ function NewChatLandingContent({
   };
   const selectPickerModel = (model: string) => {
     const selectionHarness =
-      selectedNativeHarness ?? (sandboxHasModelCatalog ? previewHarness : null);
+      selectedNativeHarness ??
+      hostCatalogHarness ??
+      (sandboxHasModelCatalog ? previewHarness : null);
     if (!selectionHarness) return;
     // Every model-picker commit also settles the effort (routing and Fusion clear it).
     userPickedModelRef.current = true;
@@ -4875,7 +4978,9 @@ function NewChatLandingContent({
   };
   const selectPickerEffort = (effort: string) => {
     const selectionHarness =
-      selectedNativeHarness ?? (sandboxHasModelCatalog ? previewHarness : null);
+      selectedNativeHarness ??
+      hostCatalogHarness ??
+      (sandboxHasModelCatalog ? previewHarness : null);
     if (!selectionHarness) return;
     const picked = effort === EFFORT_SELECT_NONE ? "" : effort;
     userPickedEffortRef.current = true;
@@ -4944,6 +5049,7 @@ function NewChatLandingContent({
     supportsModelPicker ||
     supportsPermissionMode ||
     supportsDevinMode ||
+    hostCatalogHarness !== null ||
     selectedNativeHarness === "codex-native"
       ? {
           testId: "new-chat-landing-agent-models",
@@ -5134,6 +5240,26 @@ function NewChatLandingContent({
   const pickerEntrySummaries = Object.fromEntries(
     [...harnessEntries, ...agentEntries].map((agent) => {
       const native = nativeCodingAgentForAvailableAgent(agent);
+      // Only the selected entry's host catalog is loaded; others show their saved id.
+      const catalogHarness = hostCatalogModelHarness(agent);
+      const hostCatalogLoaded =
+        catalogHarness !== null &&
+        catalogHarness === hostCatalogHarness &&
+        hostCatalogModelRows !== undefined;
+      if (!native && catalogHarness !== null) {
+        const savedModel = readRememberedHarnessOptions(catalogHarness).model;
+        const catalog = hostCatalogLoaded ? hostCatalogModelOptions : [];
+        const row = catalog.find((option) => option.id === savedModel);
+        const label =
+          row !== undefined
+            ? nativeModelLabel(row)
+            : savedModel && !hostCatalogLoaded
+              ? savedModel
+              : defaultModelLabel(catalog);
+        return [agent.id, compactModelTriggerLabel(visibleModelLabel(label))];
+      }
+      // A builtin ACP CLI row runs the vendor's own model, not an SDK brain.
+      if (!native && isAcpHarnessAgent(agent) && !agent.mine) return [agent.id, "Default"];
       if (!native) {
         // Genie's model is its own, so its row reads Default rather than its SDK label.
         if (isHeadlessCliHarness(agent)) return [agent.id, "Default"];
@@ -5155,13 +5281,15 @@ function NewChatLandingContent({
                 ? devinModelOptions
                 : native.iconKind === "cursor"
                   ? cursorModelOptions
-                  : [];
+                  : hostCatalogLoaded
+                    ? hostCatalogModelOptions
+                    : [];
       const savedFusion = fusionOption(catalog)?.fusion;
       // Preserve saved IDs while host data is absent; an empty result is authoritative.
       const hostCatalogUnavailable =
         !sandboxSelected &&
-        native.harness in hostModelCatalogs &&
-        hostModelCatalogs[native.harness] === undefined;
+        ((native.harness in hostModelCatalogs && hostModelCatalogs[native.harness] === undefined) ||
+          (catalogHarness !== null && !hostCatalogLoaded));
       const model =
         catalog.find((option) => option.id === saved.model) ??
         (hostCatalogUnavailable && saved.model ? { id: saved.model } : undefined);
@@ -5185,13 +5313,9 @@ function NewChatLandingContent({
     ? smartRoutingApprovalSupported
       ? SMART_ROUTING_APPROVAL_OPTIONS
       : []
-<<<<<<<
     : acpPermissionHarness
       ? acpPermissionOptions(acpPermissionHarness)
-      : nativePermissionOptions(selectedNativeHarness);
-=======
-    : nativePermissionOptions(permissionHarness);
->>>>>>>
+      : nativePermissionOptions(permissionHarness);
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
   const codexPlanLaunchEnabled = isFeatureEnabled(info, "codex_plan_at_launch");
@@ -5214,16 +5338,12 @@ function NewChatLandingContent({
       }
       return;
     }
-<<<<<<<
-    if (!permissionHarness) return;
-=======
     if (acpPermissionHarness) {
       setAcpPermissionMode(mode);
       rememberPickerOptions(acpPermissionHarness, { mode });
       return;
     }
-    if (!selectedNativeHarness) return;
->>>>>>>
+    if (!permissionHarness) return;
     if (supportsPermissionMode) setPermissionMode(mode);
     else if (supportsApprovalMode) {
       if (selectedNativeHarness === "codex-native") {
@@ -5407,6 +5527,7 @@ function NewChatLandingContent({
     ).some((option) => option.value === projectDefaultEffort)
       ? projectDefaultEffort
       : null;
+<<<<<<<
   // An ACP chat starts on the mode last picked for its harness, else Ask.
   useEffect(() => {
     if (!acpPermissionHarness) return;
@@ -5420,6 +5541,48 @@ function NewChatLandingContent({
     // Reseed only on a harness switch, so an in-composer pick isn't clobbered.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [acpPermissionHarness, readRememberedHarnessOptions]);
+=======
+  // Host-catalog harnesses (native agy, Grok Build) restore only their model, and
+  // leaving one clears it so its id can't ride into the next harness's launch. Runs
+  // before the native seed below, which then sets the next harness's own model.
+  const previousHostCatalogHarness = useRef<string | null>(null);
+  useEffect(() => {
+    const previous = previousHostCatalogHarness.current;
+    previousHostCatalogHarness.current = hostCatalogHarness;
+    if (hostCatalogHarness === null || sandboxSelected) {
+      if (previous !== null) {
+        setPickedModel("");
+        setPickedEffort("");
+      }
+      return;
+    }
+    const edited =
+      pickerEdits?.agentId === effectiveAgentId && pickerEdits.harness === hostCatalogHarness
+        ? pickerEdits.options
+        : {};
+    const stored = { ...readRememberedHarnessOptions(hostCatalogHarness), ...edited };
+    setPickedModel(
+      stored.model != null && hostCatalogModelOptions.some((model) => model.id === stored.model)
+        ? stored.model
+        : "",
+    );
+    setPickedEffort("");
+    // Reseed on harness or catalog changes only, like the native seed below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hostCatalogHarness, hostCatalogModelOptions, sandboxSelected, readRememberedHarnessOptions]);
+  // A builtin ACP CLI row runs its vendor CLI: drop an Agent SDK pick an older
+  // picker stored for it, so it can't ride the launch as a harness override.
+  useEffect(() => {
+    if (
+      selectedAgent &&
+      isAcpHarnessAgent(selectedAgent) &&
+      !selectedAgent.mine &&
+      pickedHarness !== null
+    ) {
+      handleSetPickedHarness(null, selectedAgent.id);
+    }
+  }, [selectedAgent, pickedHarness, handleSetPickedHarness]);
+>>>>>>>
   // Seed the harness's knobs from the user's last picks when the selected
   // harness changes (including the first mount), so a returning user starts a
   // new session on the options they used last for that harness instead of the
@@ -7080,6 +7243,7 @@ function NewChatLandingContent({
       // Codex and Devin pick models outside `modelPicker`, so their pick is pinned by harness.
       (sandboxHasModelCatalog ||
         nativeAgentHasCapability(agent, "modelPicker") ||
+        hostCatalogModelHarness(agent) !== null ||
         nativeHarness === "codex-native" ||
         nativeHarness === "devin-native") &&
       submittedModel
@@ -7232,6 +7396,7 @@ function NewChatLandingContent({
       const agentSupportsAgySkip = nativeAgentHasCapability(agent, "skipPermissions");
       const agentSupportsDevinPermission = nativeAgentHasCapability(agent, "devinPermission");
       const agentSupportsModelPicker = nativeAgentHasCapability(agent, "modelPicker");
+      const agentHostCatalogHarness = hostCatalogModelHarness(agent);
       const {
         costControlOverride,
         routingOwnsModel,
@@ -7525,7 +7690,13 @@ function NewChatLandingContent({
             ...(smartRoutingHarnessSelected ? {} : createLabels),
             [CLIENT_CREATE_TOKEN_LABEL]: createToken,
           },
-<<<<<<<
+          // ACP harnesses take their session mode as `permission_mode`; the server
+          // validates it and keeps it on the session for the runner. Ask is sent too,
+          // so it overrides a spec that skips approval.
+          permission_mode:
+            !smartRoutingHarnessSelected && acpPermissionHarness !== null
+              ? acpPermissionMode
+              : undefined,
           ...(isGenieAgent &&
           !smartRoutingHarnessSelected &&
           genieCreatePermissionMode(approvalMode) !== undefined
@@ -7550,33 +7721,6 @@ function NewChatLandingContent({
                             (m) => m.value === devinPermissionMode,
                           )?.args ?? [])
                         : undefined,
-=======
-          // Permission / approval / cursor mode → CLI flag pair, persisted as
-          // terminal_launch_args. Omitted for the default and non-native agents.
-          // ACP harnesses take their session mode as `permission_mode`; the server
-          // validates it and keeps it on the session for the runner. Ask is sent too,
-          // so it overrides a spec that skips approval.
-          permission_mode:
-            !smartRoutingHarnessSelected && acpPermissionHarness !== null
-              ? acpPermissionMode
-              : undefined,
-          terminal_launch_args: smartRoutingHarnessSelected
-            ? undefined
-            : agentSupportsPermissionMode &&
-                permissionMode !== CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE
-              ? ["--permission-mode", permissionMode]
-              : agentSupportsApprovalMode && approvalMode !== CODEX_NATIVE_DEFAULT_APPROVAL_MODE
-                ? (CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === approvalMode)?.args ?? [])
-                : agentSupportsCursorMode && cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE
-                  ? (CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === cursorExecMode)?.args ?? [])
-                  : agentSupportsAgySkip && agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE
-                    ? (AGY_NATIVE_SKIP_MODES.find((m) => m.value === agySkipMode)?.args ?? [])
-                    : agentSupportsDevinPermission &&
-                        devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE
-                      ? (DEVIN_NATIVE_PERMISSION_MODES.find((m) => m.value === devinPermissionMode)
-                          ?.args ?? [])
-                      : undefined,
->>>>>>>
           // Smart Routing starts the routed CLI in automatic review; Manual asks the
           // server for the routed CLI's explicit manual mode.
           ...(smartRoutingHarnessSelected &&
@@ -7708,13 +7852,16 @@ function NewChatLandingContent({
       let launchedOptions: HarnessOptions | null = null;
       if (!smartRoutingHarnessSelected) {
         launchedOptions = createdHarnessOptions({
-          harness: permissionHarness,
+          harness: permissionHarness ?? agentHostCatalogHarness,
           supportsPermissionMode: agentSupportsPermissionMode,
           supportsDevinMode,
           supportsApprovalMode: agentSupportsApprovalMode,
           supportsCursorMode: agentSupportsCursorMode,
           supportsAgySkipPermissions: agentSupportsAgySkip,
-          supportsModelPicker: agentSupportsModelPicker || nativeAgent?.harness === "codex-native",
+          supportsModelPicker:
+            agentSupportsModelPicker ||
+            agentHostCatalogHarness !== null ||
+            nativeAgent?.harness === "codex-native",
           supportsEffortPicker:
             selectedNativeHarness === "pi-native" || selectedNativeHarness === "codex-native",
           permissionMode,
@@ -7729,7 +7876,7 @@ function NewChatLandingContent({
           costControlMode,
         });
         if (launchedOptions !== null) {
-          writeHarnessOption(permissionHarness, launchedOptions);
+          writeHarnessOption(permissionHarness ?? agentHostCatalogHarness, launchedOptions);
         }
       }
       const launchProjectId = createProjectId;
@@ -7760,6 +7907,10 @@ function NewChatLandingContent({
               : {}),
             hostId: sandboxSelected ? SANDBOX_HOST_CHOICE : (selectedHostId ?? undefined),
             workspace: sandboxSelected ? undefined : workspaceTrimmed,
+            // Only a selection checked against the catalog is the project's to carry.
+            ...(mcpRegistryEnabled && !mcpRegistryCatalog.loading && !mcpRegistryCatalog.error
+              ? { mcpRegistryServices: mcpServicesForLaunch }
+              : {}),
           },
           storedProjectConfig ?? {},
         );
