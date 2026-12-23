@@ -3,5 +3,3 @@
 # PR numbers only. Blank lines and `#` comments are ignored. A listed PR is
 # held out of every ring's composition until removed.
 11185             # Android connection status; rebased onto upstream 12-12, but its composition with #8770 still needs a MainActivityTest seed carrying its own Databricks test hostnames, which the reference policy rejects (12-12)
-8992              # model-viewer loading state; upstream #18536 (merged 12-18 15:33Z, supersedes bot #9010, which this PR incorporated) now ships the loading status with a different implementation (~600 conflicting test lines). Bryan to close it or rebase its download-progress parts onto #18536 (rebase-1218)
-18382             # ACP harness agents grouped with harnesses in project settings; upstream #19093 moved that picker split into ProjectAgentFields.tsx (still filters isNativeCodingAgent), so the fix no longer lands and its new test fails in the composition. Owner to move the change to ProjectAgentFields.tsx (rebase-1223)
