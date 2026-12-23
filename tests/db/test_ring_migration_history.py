@@ -56,6 +56,8 @@ def test_bootstrap_metadata_preserves_migrated_tables(tmp_path: Path) -> None:
         ("04ad1cb0328e", "27d16059fab9"),
         ("91c2e7a4d6b8",),
         ("91c2e7a4d6b8", "7fc806e94a38"),
+        ("9674eccf80b9",),
+        ("9674eccf80b9", "0ab296caef0f"),
     ],
 )
 def test_resume_published_branches(tmp_path: Path, upgrade, revisions: tuple[str, ...]) -> None:
