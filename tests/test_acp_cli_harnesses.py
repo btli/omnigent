@@ -111,7 +111,7 @@ def test_spawn_env_forwards_cwd_sandbox_and_quotes_command(
     expected_os_env = dataclasses.asdict(os_env)
     expected_os_env["sandbox"].pop("docker_build")
     assert json.loads(env["HARNESS_ACP_OS_ENV"]) == expected_os_env
-    # Rows own their model selection: no model var may ride along.
+    # A spec without a model sends no model var.
     assert "HARNESS_ACP_MODEL" not in env
 
 
