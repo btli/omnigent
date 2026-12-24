@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.file_store import FileStore
     from omnigent.stores.permission_store import PermissionStore
+    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 
@@ -462,6 +463,7 @@ class FactoryRuntime:
         project_store: ProjectStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
+        scheduled_task_store: ScheduledTaskStore | None = None,
         artifact_store: ArtifactStore | None = None,
         file_store: FileStore | None = None,
         comment_store: CommentStore | None = None,
@@ -517,6 +519,7 @@ class FactoryRuntime:
         )
         self.agent_store = agent_store
         self.agent_cache = agent_cache
+        self.scheduled_task_store = scheduled_task_store
         self.identity_spec_failures: dict[tuple[int, str], tuple[int, str]] = {}
         self.artifact_store = artifact_store
         self.file_store = file_store
@@ -776,15 +779,22 @@ class FactoryRuntime:
         user_id: str | None = None,
         session_id: str | None = None,
         subject_id: str | None = None,
+        props: dict[str, Any] | None = None,
     ) -> None:
-        """Queue optional usage without waiting for beta storage on the request path."""
+        """Queue optional usage and its debug mirror without waiting for beta storage."""
         try:
             if not self.may_be_enabled() or not self.beta_ready():
                 return
-            from omnigent.factory.beta.usage import EVENT_PROPERTIES, UsageDelivery, count_dropped
+            from omnigent.factory.beta.usage import (
+                EVENT_PROPERTIES,
+                UsageDelivery,
+                clean_properties,
+                count_dropped,
+            )
 
             if name not in EVENT_PROPERTIES:
                 return
+            properties = clean_properties(name, props)
             created_at = int(time.time())
             if not self._lock.acquire(blocking=False):
                 count_dropped("busy_lock")
@@ -803,6 +813,7 @@ class FactoryRuntime:
                         user_id=user_id,
                         session_id=session_id,
                         subject_id=subject_id,
+                        props=properties,
                         created_at=created_at,
                     )
                 )
@@ -1901,8 +1912,13 @@ class FactoryRuntime:
         if owners is not None:
             owners.update((project.id, project.user_id) for project in projects.values())
         levels: dict[str, int] = {}
+        sessions_by_id = {session.id: session for session in sessions}
         for chunk in batched(projects, MAX_LEVELS_BATCH):
-            answer = self._access_provider.session_levels(user_id, chunk)
+            answer = self._access_provider.session_levels(
+                user_id,
+                chunk,
+                sessions={session_id: sessions_by_id[session_id] for session_id in chunk},
+            )
             levels.update(
                 (session_id, answer[session_id])
                 for session_id in chunk
