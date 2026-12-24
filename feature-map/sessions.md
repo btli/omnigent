@@ -301,7 +301,15 @@ the header menu), and each place is a separate entry point.
   or **Unpin from sidebar**. Pins belong to the viewer and project in this browser,
   including for Viewers; toggling a pin does not open the session. The Lead is pinned
   by default, and unpinning it is remembered. A role with no session says **No session** and opens
-  in the Team dialog, where it starts. On desktop the
+  in the Team dialog, where it starts. Roles with a session show a small line below
+  their name: the harness icon and name, then an environment icon, matching the sidebar
+  session metadata. Hover the harness or the environment icon to see its tooltip: the
+  harness product name (for example **Claude Code**), and the local machine, sandbox provider or connected
+  host name. The icons aren't separate tab stops. Starting or failed sandboxes show
+  that state; unavailable host details fall back to **Sandbox** or **Remote host**.
+  The row's accessible description includes the harness, environment and live status.
+  Roles without a session have no metadata line.
+  On desktop the
   rail and its open tool run the window's full height, beside the project header.
   **Edit team**, in the tool's header beside close, opens the roles and role-session controls,
   starting on the Lead, whose instructions are its **Charter**. Its list runs
@@ -325,7 +333,7 @@ the header menu), and each place is a separate entry point.
   It explains: “The reviewer gets each ticket when it moves to <review stage name>.”
   The configured stage name falls back to “the review stage” when unresolved.
   Any selected reviewer can approve changes; tickets entering review go to every
-  listed reviewer. Additional reviewers must be roles created by a person.
+  listed reviewer. The owner or a Manager in person can add roles created by the Lead.
   On a project whose Factory was first turned on since the Lead could, the Lead's
   own session can also choose them, once, with its `reviewer_set` tool, as
   `/setup-project` does. Any choice of reviewers, or deleting a reviewing role, ends
@@ -852,7 +860,10 @@ the header menu), and each place is a separate entry point.
   returns. Two remembered modes, kept in this browser, decide how a space opens.
   A space opened from the Spaces page, its pin under **Spaces** in the sidebar,
   or a space link (new tab or in-app) uses the mode last chosen for that space,
-  and fills the screen if none was chosen. Opened from the Spaces page or a pin,
+  and fills the screen if none was chosen. A plain click on this server's space
+  link in a chat message opens it in the app, the desktop app included; a
+  modifier click or a copy keeps the link's own URL
+  (`ChatMarkdown.externalLinkFallback.test.tsx`). Opened from the Spaces page or a pin,
   the page stays while the space's session is looked up (the row shows a
   spinner), then the session opens with the space loading in its own place: the
   side panel, or the full-screen space area. On a phone, where a space fills the
@@ -1119,7 +1130,8 @@ browser.
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
-  lanes that don't fit collapse from the right. Phones show one stage at a time
+  lanes collapse only by hand, and the row scrolls sideways when lanes overflow.
+  Phones show one stage at a time
   from tabs that remember the last one. Dragging, collapsing and phone tabs apply
   to the ungrouped stage columns; the Owner-grouped view keeps its stage grid.
   Managers, the owner included, choose **Share** in the project's ⋯ menu, or
@@ -2665,7 +2677,9 @@ its discoverability.
   full screen, and `web/src/spaces/ui/SpaceOpenSessionButton.test.tsx` the menu.
   By hand: start a local server with `OMNIGENT_FEATURES=spaces`, create a space
   from the Spaces page, open it from the sidebar pin (sidebar stays) and from its
-  copied link in a new tab (sidebar stays as it was; the space opens in the mode last chosen for it). With
+  copied link in a new tab (sidebar stays as it was; the space opens in the mode last chosen for it).
+  Ask a session to reply with the copied link and click it in the reply: the space opens in the
+  app, while a Ctrl- or Cmd-click opens the copied URL in a new tab. With
   `OMNIGENT_FEATURES=spaces,workspace_sidebar_v2` the same steps show the space as a
   tab of the tabs sidebar (`WorkspaceTabsPanel.spaces.test.tsx`,
   `tests/e2e_ui/spaces/test_space_tabs_sidebar.py`). The templates' own buttons send
