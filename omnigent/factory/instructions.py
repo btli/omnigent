@@ -371,6 +371,7 @@ class FactoryInstructionsProvider:
                 role_permission_launch_labels,
                 role_session_permission_args,
             )
+            from omnigent.native.permission_modes import ACP_PERMISSION_MODE_LABEL_KEY
 
             try:
                 mode = identity_launch_settings(project, identity).get("permission_mode")
@@ -399,6 +400,7 @@ class FactoryInstructionsProvider:
                             *ROLE_PERMISSION_MODE_LABELS.values(),
                             revision_key,
                             "omnigent.claude_native.launch_permission_mode",
+                            ACP_PERMISSION_MODE_LABEL_KEY,
                         )
                     }
                     store = self._runtime.conversation_store
