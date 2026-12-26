@@ -16206,6 +16206,8 @@ describe("starter card project mode", () => {
           harness: "claude-native",
           permissionMode: "acceptEdits",
         }),
+        // This server declares no role modes.
+        roleModes: {},
       },
       expect.objectContaining({ isCurrent: expect.any(Function) }),
     );
@@ -16417,9 +16419,10 @@ describe("starter card project mode", () => {
     expect(screen.queryByTestId("home-project-lead-issue")).toBeNull();
     fireEvent.click(submit);
     await waitFor(() => expect(factoryProject.create).toHaveBeenCalledTimes(1));
-    expect(factoryProject.create.mock.calls[0][0].launch).toMatchObject({
-      agentId: "a_pi",
-      harness: "pi-native",
+    expect(factoryProject.create.mock.calls[0][0]).toMatchObject({
+      launch: { agentId: "a_pi", harness: "pi-native" },
+      // The create checks a saved mode against them, as New project's does.
+      roleModes: { "pi-native": "ask" },
     });
   });
 
