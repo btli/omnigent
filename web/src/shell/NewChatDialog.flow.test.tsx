@@ -3411,7 +3411,7 @@ describe("NewChatLandingScreen create flow", () => {
     expect(stored?.mode).toBe("plan");
   });
 
-  it("omits terminal_launch_args when antigravity-native permissions are left at default", async () => {
+  it("pins Request review when antigravity-native is left at Ask every time", async () => {
     setAgents([
       agent({ id: "ag_agy", name: "antigravity-native-ui", display_name: "Antigravity" }),
     ]);
@@ -3428,10 +3428,12 @@ describe("NewChatLandingScreen create flow", () => {
     await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
     const [, init] = vi.mocked(authenticatedFetch).mock.calls[0] as [string, RequestInit];
     const body = JSON.parse(init.body as string);
-    // Anchor so the absence check is not vacuous against a malformed body.
     expect(body.labels?.["omnigent.wrapper"]).toBe("antigravity-native-ui");
-    // Untouched → agy keeps its own request-review prompt.
-    expect(body.terminal_launch_args).toBeUndefined();
+    // Without a flag agy would start in Auto or the user's saved mode.
+    expect(body.terminal_launch_args).toEqual([
+      "--settings",
+      '{"agentMode":"","toolPermission":"request-review"}',
+    ]);
   });
 
   it("sends Ask as permission_mode default so it overrides an ACP spec's bypass", async () => {
@@ -3517,7 +3519,7 @@ describe("NewChatLandingScreen create flow", () => {
     expect(screen.getByTestId("new-chat-landing-agy-skip-banner")).toHaveTextContent(
       "all tool permission prompts disabled",
     );
-    pickPermissionOption("default");
+    pickPermissionOption("request-review");
     expect(screen.queryByTestId("new-chat-landing-agy-skip-banner")).toBeNull();
   });
 
