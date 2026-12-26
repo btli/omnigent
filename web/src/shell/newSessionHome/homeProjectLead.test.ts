@@ -8,7 +8,8 @@ describe("homeProjectLeadIssue", () => {
     permissionMode: string | undefined,
     modesSaved = true,
     agentName = "the agent",
-  ) => homeProjectLeadIssue({ harness, agentName, permissionMode, modesSaved, roleModes: {} });
+    roleModes: Record<string, string> = {},
+  ) => homeProjectLeadIssue({ harness, agentName, permissionMode, modesSaved, roleModes });
 
   it.each([
     ["a harness with a role default", "claude-native", undefined],
@@ -18,6 +19,11 @@ describe("homeProjectLeadIssue", () => {
     ["an ACP harness, whose roles ask by default", "antigravity-acp", undefined],
   ])("lets the Lead start with %s", (_case, harness, mode, modesSaved = true) => {
     expect(issue(harness, mode, modesSaved)).toBeNull();
+  });
+
+  it("lets the Lead start on Antigravity once the server declares its role mode", () => {
+    const roleModes = { "antigravity-native": "request-review" };
+    expect(issue("antigravity-native", undefined, true, "Antigravity", roleModes)).toBeNull();
   });
 
   it.each(["pi-native", "antigravity-native"])(
