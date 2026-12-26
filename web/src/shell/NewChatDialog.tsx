@@ -7397,6 +7397,7 @@ function NewChatLandingContent({
         ...(effort ? { effort } : {}),
         ...(rolePermissionMode ? { permissionMode: rolePermissionMode } : {}),
       },
+      roleModes: factoryRoleModes,
     };
   };
 
