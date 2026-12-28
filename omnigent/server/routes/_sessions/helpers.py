@@ -433,6 +433,7 @@ from omnigent.stores.conversation_store import (
     ConversationHostChangedError,
     ConversationNotFoundError,
     NameAlreadyExistsError,
+    ProjectFence,
     muted_label_key,
     runner_seen_is_fresh,
 )
@@ -7752,6 +7753,7 @@ async def _launch_runner_on_host_impl(
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
     expected_host_id: str | None = None,
+    original_launch: Conversation | None = None,
 ) -> _HostLaunchAttempt:
     """
     Ask a host to spawn a runner for a session and capture the result.
@@ -7779,6 +7781,8 @@ async def _launch_runner_on_host_impl(
     :param host_conn: The live ``HostConnection`` for the host.
     :param replace_move_claim: Whether this launch may replace a move's claim
         on the runner; only the move's own sandbox launch may.
+    :param original_launch: The session as its launch first read it. Its filing and
+        archive state decide cleanup's guard through refreshes.
     :returns: The :class:`_HostLaunchAttempt` — the new runner id plus any
         structured refusal from the host.
     """
@@ -7845,6 +7849,7 @@ async def _launch_runner_on_host_impl(
             recovery=recovery,
             recovery_allowed=recovery_allowed,
             **({"expected_host_id": expected_host_id} if expected_host_id is not None else {}),
+            original_launch=original_launch if original_launch is not None else conv,
         )
         # Re-insert so the plain dict's insertion order is newest-last, then
         # evict from the front once past the cap.
@@ -7913,6 +7918,7 @@ async def _launch_runner_on_host_locked(
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
     expected_host_id: str | None = None,
+    original_launch: Conversation | None = None,
 ) -> _HostLaunchAttempt:
     """The launch round-trip proper; runs under the conversation's lock."""
     from dataclasses import replace
@@ -7954,11 +7960,19 @@ async def _launch_runner_on_host_locked(
         recovery = launching
     try:
         # Do not overwrite a newer runner claim. A host constraint also survives
-        # admission; unconstrained launches may outlive host revocation.
+        # admission; unconstrained launches may outlive host revocation. Cleanup's guard
+        # decides from the launch's own read: a refresh may see cleanup's archive or unfiling.
+        launch = original_launch if original_launch is not None else conv
+        project_id = launch.project_id or conv.project_id
+        expected = (
+            replace(conv, project_id=project_id, archived=launch.archived)
+            if project_id is not None
+            else conv
+        )
         binding_options: dict[str, Any] = (
-            {"expected_binding": conv}
+            {"expected_binding": expected}
             if expected_host_id is not None
-            else {"expected_runner": conv}
+            else {"expected_runner": expected}
         )
         bound_conv = await asyncio.to_thread(
             conversation_store.replace_runner_id,
@@ -10008,6 +10022,7 @@ def _build_new_item(
                 "factory_level_cap",
                 "factory_source_session_id",
                 "factory_delivery",
+                "factory_connection_delivery",
             }
         }
 
@@ -11320,6 +11335,7 @@ def _build_policy_engine_from_spec_impl(
     automation_factory: Any = None,
     automation_owner: str | None = None,
     automation_task: Any = None,
+    automation_project: Any = None,
     automation_delete_review: bool = False,
 ) -> PolicyEngine:
     """Build an engine for *spec*, reusing a conversation row when held.
@@ -11350,6 +11366,7 @@ def _build_policy_engine_from_spec_impl(
         automation_factory=automation_factory,
         automation_owner=automation_owner,
         automation_task=automation_task,
+        automation_project=automation_project,
         automation_delete_review=automation_delete_review,
     )
 
@@ -13070,6 +13087,7 @@ def _persist_stored_session_bundle(
     inference_model: str | None = None,
     git_branch: str | None = None,
     created_by: str | None = None,
+    fence_project: ProjectFence = False,
 ) -> CreatedSessionResponse:
     """
     Persist database rows for a bundle already written to artifacts.
@@ -13100,6 +13118,9 @@ def _persist_stored_session_bundle(
         inference_kwargs["inference_snapshot"] = inference_snapshot
     if inference_model is not None:
         inference_kwargs["model_override"] = inference_model
+    from omnigent.stores.conversation_store import ProjectFenceOptions
+
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     try:
         created = conversation_store.create_session_with_agent(
             agent_id=agent_id,
@@ -13115,6 +13136,7 @@ def _persist_stored_session_bundle(
             parent_conversation_id=metadata.parent_session_id,
             runner_id=runner_id,
             project_id=metadata.project_id,
+            **fence_options,
             host_id=metadata.host_id,
             created_by=created_by,
             **inference_kwargs,
@@ -13170,6 +13192,7 @@ def _persist_session_for_uploaded_agent(
     inference_snapshot: dict[str, Any] | None = None,
     inference_model: str | None = None,
     git_branch: str | None = None,
+    fence_project: ProjectFence = False,
 ) -> CreatedSessionResponse:
     """
     Persist a top-level session bound to the agent row of an earlier, identical upload.
@@ -13185,6 +13208,9 @@ def _persist_session_for_uploaded_agent(
     :raises SQLAlchemyError: If the database transaction fails for
         any non-integrity reason.
     """
+    from omnigent.stores.conversation_store import ProjectFenceOptions
+
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     try:
         conversation = conversation_store.create_conversation(
             agent_id=agent.id,
@@ -13195,6 +13221,7 @@ def _persist_session_for_uploaded_agent(
             git_branch=git_branch,
             terminal_launch_args=metadata.terminal_launch_args,
             project_id=metadata.project_id,
+            **fence_options,
             inference_snapshot=inference_snapshot,
             labels=metadata.labels,
             reasoning_effort=metadata.reasoning_effort,
