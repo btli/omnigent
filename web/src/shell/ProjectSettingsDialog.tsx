@@ -927,7 +927,7 @@ export function ProjectSettingsDialog({
           {projectId !== null && (
             <ProjectMcpDisabledField
               projectId={projectId}
-              hostId={modelCatalogHostId}
+              hostId={browsableHostId}
               onDropdownOpenChange={onDropdownOpenChange}
             />
           )}
