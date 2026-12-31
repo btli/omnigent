@@ -3,3 +3,4 @@
 # PR numbers only. Blank lines and `#` comments are ignored. A listed PR is
 # held out of every ring's composition until removed.
 11185             # Android connection status; rebased onto upstream 12-12, but its composition with #8770 still needs a MainActivityTest seed carrying its own Databricks test hostnames, which the reference policy rejects (12-12)
+19498             # subsumed by upstream #19630 (flagged for closure 12-30)

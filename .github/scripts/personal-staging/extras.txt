@@ -20,3 +20,4 @@
 9473              # bot replacement for closed #9423 (Workspace rail viewer insets)
 10032             # bot replacement for closed #10024 (desktop downloads keep request headers)
 branch:fix/antigravity-color-chat-pill     # Use the color Antigravity glyph in chat
+19572             # bot replacement for closed #13591 (Clear Inbox badge when runner offline)
