@@ -53,6 +53,7 @@ interface HarnessCatalogRow {
     effort?: string | null;
     workspace_file_mentions?: boolean | null;
     workspace_trust_preanswered?: boolean | null;
+    parent_answerable_questions?: boolean | null;
   } | null;
 }
 
