@@ -30,6 +30,9 @@ import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useProjectAgentModelChoices } from "@/hooks/useAgentModelChoices";
 import { useStableCallback } from "@/hooks/useStableCallback";
 import { useHosts } from "@/hooks/useHosts";
+import { useMcpRegistryCatalog } from "@/hooks/useMcpRegistry";
+import { ProjectMcpServicesField } from "@/shell/ProjectMcpServicesField";
+import { projectMcpRegistryServices } from "@/shell/projectPrefill";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { isFeatureEnabled, sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -146,6 +149,9 @@ export function ProjectSettingsDialog({
   const sandboxProvider = info !== "loading" ? info.sandbox_provider : null;
   const sandboxProviders = managedSandboxesEnabled ? sandboxProviderOptions(info) : [];
   const systemPromptOffered = isFeatureEnabled(info, "default_system_prompt");
+  // Like the composer's MCP picker, offered only when the server has a registry.
+  const mcpRegistryEnabled = info !== "loading" && !!info.enabled_connections?.includes("mcp");
+  const mcpCatalog = useMcpRegistryCatalog(open && mcpRegistryEnabled);
 
   // Draft fields. Seeded from the stored config each time the dialog opens (or
   // the fetched config arrives); local until saved.
@@ -174,6 +180,9 @@ export function ProjectSettingsDialog({
   // Seeded even while the field is hidden, so saving with the feature off keeps
   // the stored prompt.
   const [systemPrompt, setSystemPrompt] = useState("");
+  // MCP services new chats start with; `null` = no default.
+  const [mcpServices, setMcpServices] = useState<string[] | null>(null);
+  const [mcpAuthorizing, setMcpAuthorizing] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [factoryStatus, setFactoryStatus] = useState<{
@@ -280,6 +289,7 @@ export function ProjectSettingsDialog({
     setPendingRepoUrl("");
     setRepositoryChanged(false);
     setRepositoryProblem(null);
+    setMcpServices(projectMcpRegistryServices(c.mcp_registry_services) ?? null);
     setWorkspaceOpen(false);
     setConnectOpen(false);
     setRuntimeIssue(null);
@@ -313,7 +323,7 @@ export function ProjectSettingsDialog({
   const saveSettings = async (enablingFactory = false) => {
     // Guard against submitting a blank draft seeded from a failed load, which
     // the server would read as "clear the stored defaults".
-    if (loadFailed || isLoading || modelBlocked || (enablingFactory && choices.unsupported)) return;
+    if (loadFailed || isLoading || modelBlocked || mcpAuthorizing || (enablingFactory && choices.unsupported)) return;
     // A last-start agent that no longer exists saves as the stored agent, even
     // before the fallback effect below has re-rendered the field.
     const savedAgentId = launchAgentGone ? (stored?.agent_id ?? null) : agentId;
@@ -409,6 +419,12 @@ export function ProjectSettingsDialog({
       if (permissionMode === NONE) delete config.permission_mode;
       else config.permission_mode = permissionMode;
     }
+
+    // Without a registry there is nothing to pick, so the saved default is kept,
+    // not one a last start filled in.
+    const mcpDefault = mcpRegistryEnabled ? mcpServices : stored?.mcp_registry_services;
+    if (mcpDefault != null) config.mcp_registry_services = mcpDefault;
+    else delete config.mcp_registry_services;
 
     const runtimeChanged = factoryRuntimeConfigChanged(stored ?? {}, config);
     const workspaceChangedHosts =
@@ -909,6 +925,28 @@ export function ProjectSettingsDialog({
             </Field>
           )}
 
+          {mcpRegistryEnabled && (
+            <Field
+              label="MCP services"
+              hint={
+                mcpServices === null
+                  ? "New chats start with your last MCP selection"
+                  : mcpServices.length === 0
+                    ? "New chats start with no MCP services"
+                    : "Selected for new chats; change them per chat"
+              }
+            >
+              <ProjectMcpServicesField
+                value={mcpServices}
+                onChange={setMcpServices}
+                catalog={mcpCatalog}
+                disabled={inputsDisabled}
+                onDropdownOpenChange={onDropdownOpenChange}
+                onAuthorizingChange={setMcpAuthorizing}
+              />
+            </Field>
+          )}
+
           {projectId !== null && (
             <FactoryOptInField
               projectId={projectId}
@@ -918,6 +956,7 @@ export function ProjectSettingsDialog({
               prepareEnable={() => saveSettings(true)}
               disabled={
                 updateConfig.isPending ||
+                mcpAuthorizing ||
                 (!factoryEnabled &&
                   (isLoading || loadFailed || modelBlocked || choices.unsupported))
               }
@@ -961,7 +1000,7 @@ export function ProjectSettingsDialog({
               type="submit"
               data-testid="project-settings-save"
               loading={updateConfig.isPending}
-              disabled={inputsDisabled || loadFailed || modelBlocked}
+              disabled={inputsDisabled || loadFailed || modelBlocked || mcpAuthorizing}
             >
               Save
             </Button>
