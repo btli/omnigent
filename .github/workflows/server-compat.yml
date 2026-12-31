@@ -106,10 +106,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Fetch canonical tags on forks
-        run: bash .github/scripts/ci/fetch-canonical-tags.sh
+      - name: Fetch the release tag
+        env:
+          TAG: ${{ needs.resolve-latest.outputs.latest_tag }}
+        run: |
+          if [ "$GITHUB_REPOSITORY" = "$SOURCE_REPO" ]; then
+            git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          else
+            git fetch --no-tags --depth=1 "https://github.com/${SOURCE_REPO}.git" "refs/tags/${TAG}:refs/tags/${TAG}"
+          fi
       - name: Run compat smoke (Config 1)
         uses: ./.github/actions/compat-smoke-run
         with:
@@ -124,10 +129,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Fetch canonical tags on forks
-        run: bash .github/scripts/ci/fetch-canonical-tags.sh
+      - name: Fetch the release tag
+        env:
+          TAG: ${{ needs.resolve-latest.outputs.latest_tag }}
+        run: |
+          if [ "$GITHUB_REPOSITORY" = "$SOURCE_REPO" ]; then
+            git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          else
+            git fetch --no-tags --depth=1 "https://github.com/${SOURCE_REPO}.git" "refs/tags/${TAG}:refs/tags/${TAG}"
+          fi
       - name: Run compat smoke (Config 2)
         uses: ./.github/actions/compat-smoke-run
         with:
@@ -142,10 +152,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Fetch canonical tags on forks
-        run: bash .github/scripts/ci/fetch-canonical-tags.sh
+      - name: Fetch the release tag
+        env:
+          TAG: ${{ needs.resolve-latest.outputs.latest_tag }}
+        run: |
+          if [ "$GITHUB_REPOSITORY" = "$SOURCE_REPO" ]; then
+            git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          else
+            git fetch --no-tags --depth=1 "https://github.com/${SOURCE_REPO}.git" "refs/tags/${TAG}:refs/tags/${TAG}"
+          fi
       - name: Run UI compat smoke (Config A)
         uses: ./.github/actions/compat-smoke-ui-run
         with:
@@ -160,10 +175,15 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Fetch canonical tags on forks
-        run: bash .github/scripts/ci/fetch-canonical-tags.sh
+      - name: Fetch the release tag
+        env:
+          TAG: ${{ needs.resolve-latest.outputs.latest_tag }}
+        run: |
+          if [ "$GITHUB_REPOSITORY" = "$SOURCE_REPO" ]; then
+            git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          else
+            git fetch --no-tags --depth=1 "https://github.com/${SOURCE_REPO}.git" "refs/tags/${TAG}:refs/tags/${TAG}"
+          fi
       - name: Run UI compat smoke (Config B)
         uses: ./.github/actions/compat-smoke-ui-run
         with:
