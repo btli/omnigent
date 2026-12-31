@@ -322,7 +322,7 @@ export function ProjectSettingsDialog({
   const saveSettings = async (enablingFactory = false) => {
     // Guard against submitting a blank draft seeded from a failed load, which
     // the server would read as "clear the stored defaults".
-    if (loadFailed || isLoading || modelBlocked || (enablingFactory && choices.unsupported)) return;
+    if (loadFailed || isLoading || modelBlocked || mcpAuthorizing || (enablingFactory && choices.unsupported)) return;
     // A last-start agent that no longer exists saves as the stored agent, even
     // before the fallback effect below has re-rendered the field.
     const savedAgentId = launchAgentGone ? (stored?.agent_id ?? null) : agentId;
@@ -939,7 +939,7 @@ export function ProjectSettingsDialog({
                 value={mcpServices}
                 onChange={setMcpServices}
                 catalog={mcpCatalog}
-                disabled={isLoading || updateConfig.isPending}
+                disabled={inputsDisabled}
                 onDropdownOpenChange={onDropdownOpenChange}
                 onAuthorizingChange={setMcpAuthorizing}
               />
@@ -955,6 +955,7 @@ export function ProjectSettingsDialog({
               prepareEnable={() => saveSettings(true)}
               disabled={
                 updateConfig.isPending ||
+                mcpAuthorizing ||
                 (!factoryEnabled &&
                   (isLoading || loadFailed || modelBlocked || choices.unsupported))
               }
